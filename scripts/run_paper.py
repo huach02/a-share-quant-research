@@ -1,0 +1,267 @@
+"""Run archived replays or operate the local forward paper-trading dashboard."""
+from argparse import ArgumentParser
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+import sqlite3
+from threading import Event, Thread
+
+import pandas as pd
+
+from download_panel import ROOT
+from paper_data import (CHINA, MEMBERS, SAMPLES, next_session, online_quotes, online_series, planned_session,
+                        previous_month_signal, replay_quotes, session_quotes, trading_month_end)
+from paper_strategy import (BOOKS, CAPITAL, VOLUME_FACTOR, advance, date_ranks, factor_inputs, factor_ranks,
+                            initial_state, targets_for)
+
+
+OUTPUT = ROOT / 'reports/local/paper'
+PAGE = ROOT / 'scripts/paper_dashboard.html'
+LOG = logging.getLogger('paper')
+
+
+def summary(state):
+    result = {}
+    for key in BOOKS:
+        values = pd.Series([CAPITAL, *(row['books'][key]['nav'] for row in state['history'])])
+        daily = [row['books'][key] for row in state['history']]
+        orders = [row for row in state['orders'] if row['book'] == key]
+        result[key] = {'return': float(values.iloc[-1] / CAPITAL - 1),
+                       'drawdown': float((values / values.cummax() - 1).min()),
+                       'mean_cash': sum(row['cash'] / row['nav'] for row in daily) / max(1, len(daily)),
+                       'turnover': sum(row.get('turnover', 0.) for row in daily) * 252 / max(1, len(daily)),
+                       'fees': sum(row['fee'] for row in orders),
+                       'fills': sum(row['filled'] > 0 for row in orders), 'attempts': len(orders)}
+    return result
+
+
+def replay(sample):
+    raw, adjusted, market = replay_quotes(sample)
+    dates = market.index[market.index.year == int(sample[-4:])]
+    state = initial_state(str(dates[0].date()), 'replay')
+    inputs = factor_inputs(adjusted, market)
+    signals = {}
+    for position, day in enumerate(dates):
+        # The last observation cannot establish the next session from the archive alone.
+        month_end = position + 1 < len(dates) and dates[position + 1].month != day.month
+        raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
+        ranks = date_ranks(inputs, day, previous_month_signal(day, market.index)) if month_end else None
+        if ranks is not None:
+            signals[day] = ranks[0]
+        advance(state, str(day.date()), raws, adjs, ranks)
+    state.update({'source': '本地历史归档', 'sample': sample, 'summary': summary(state),
+                  'factors': diagnose_factors(dates, adjusted, inputs, signals)})
+    return state
+
+
+def diagnose_factors(dates, adjusted, inputs, signals):
+    opening = pd.DataFrame({code: series.open.where(series.volume.gt(0)) for code, series in adjusted.items()})
+    diagnostics = {key: [] for key in ['综合量价', '中期趋势', '月度反转', '特异低波', '量价压力']}
+    for day, following in zip(signals, list(signals)[1:]):
+        start, end = (dates.get_loc(stamp) + 2 for stamp in (day, following))
+        if end >= len(dates):
+            continue
+        forward_return = opening.loc[dates[end]] / opening.loc[dates[start]] - 1
+        ranks = factor_ranks(inputs, day)
+        columns = [signals[day], ranks[['momentum_12_1', 'momentum_6_1']].mean(axis=1),
+                   ranks.reversal_1m, ranks.low_idio_vol, ranks[VOLUME_FACTOR]]
+        for key, scores in zip(diagnostics, columns, strict=True):
+            paired = pd.DataFrame({'score': scores, 'return': forward_return}).dropna().sort_values('score')
+            count = len(paired) // 5
+            if count < 5 or paired.score.nunique() < 2:
+                continue
+            ic = paired.score.corr(paired['return'], method='spearman')
+            if pd.notna(ic):
+                spread = paired['return'].iloc[-count:].mean() - paired['return'].iloc[:count].mean()
+                diagnostics[key].append((ic, spread))
+    result = []
+    for key, observations in diagnostics.items():
+        if observations:
+            values = pd.DataFrame(observations, columns=['ic', 'spread'])
+            result.append({'name': key, 'months': len(values), 'ic': float(values.ic.mean()),
+                           'positive': int(values.ic.gt(0).sum()), 'spread': float(values.spread.mean())})
+    return result
+
+
+def replay_all():
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    for sample in SAMPLES:
+        state = replay(sample)
+        target = OUTPUT / f'{sample}.json'
+        with open(temporary := target.with_suffix('.tmp'), 'w', encoding='utf-8') as stream:
+            json.dump(state, stream, ensure_ascii=False, allow_nan=False)
+        os.replace(temporary, target)
+        for book, stats in state['summary'].items():
+            print(f"{sample} {book}: return={stats['return']:+.2%} drawdown={stats['drawdown']:.2%} "
+                  f"turnover={stats['turnover']:.2f} cash={stats['mean_cash']:.2%} "
+                  f"fills={stats['fills']}/{stats['attempts']} fees={stats['fees']:.2f}", flush=True)
+
+
+def database():
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(OUTPUT / 'forward.sqlite', timeout=8)
+    db.execute('CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL)')
+    db.commit()
+    return db
+
+
+def load(db):
+    row = db.execute('SELECT state FROM account WHERE id = 1').fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def persist(db, state, previous):
+    db.execute('BEGIN IMMEDIATE')
+    current = load(db)
+    if (current['last'] if current else None) != previous:
+        db.rollback()
+        raise RuntimeError('Another forward update completed first. Reload before retrying.')
+    db.execute('INSERT OR REPLACE INTO account VALUES (1, ?)', (json.dumps(state, ensure_ascii=False, allow_nan=False),))
+    db.commit()
+
+
+def forward(now, *, prepare_preview=False):
+    with closing(database()) as db:
+        state = load(db)
+    today = now.date()
+    if now.hour < 18 or not planned_session(today):
+        return '等待交易日 18:00 后的收盘数据'
+    if state is not None and state['last'] >= str(today):
+        return '当日行情与账本已同步'
+    previous = state['last'] if state else None
+    pending_history = trading_month_end(today) or prepare_preview or state is None
+    first = today - timedelta(days=550 if pending_history else 16)
+    if previous:
+        first = min(first, date.fromisoformat(previous) - timedelta(days=5))
+    market = online_series('sh000905', first, today)['close'].dropna()
+    if market.empty or market.index[-1].date() != today:
+        raise ValueError('行情源尚未返回今日指数收盘数据')
+    dates = [day for day in market.index if day.date() >= today or previous and str(day.date()) > previous]
+    if state is None:
+        state = initial_state(str(today), 'forward')
+        state['started_at'] = now.isoformat(timespec='seconds')
+        state['anchors'] = {}
+    universe = set(MEMBERS) if pending_history else set()
+    for book in state['books'].values():
+        universe.update(book['units'])
+        universe.update(order['code'] for order in book['pending'])
+    if universe and state['anchors']:
+        anchor_dates = [date.fromisoformat(state['anchors'][code][0]) for code in universe if code in state['anchors']]
+        first = min([first, *anchor_dates])
+        if first < market.index[0].date():
+            market = online_series('sh000905', first, today)['close'].dropna()
+    raw, adjusted = online_quotes(first, today, market, universe, state['anchors'])
+    if pending_history:
+        ranks = date_ranks(factor_inputs(adjusted, market), market.index[-1], previous_month_signal(market.index[-1], market.index))
+        state['preview'] = {'date': str(today), 'target': targets_for('candidate', state['books']['candidate'], *ranks)}
+    else:
+        ranks = None
+    for day in dates:
+        raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
+        if day.date() < today and trading_month_end(day.date()):
+            state['skipped'].append(f'{day.date()} 收盘未在线，未补生成调仓指令')
+        if pending_history and day.date() == today:
+            coverage = len(raws.keys() & adjs.keys()) / len(MEMBERS)
+            if coverage < .90:
+                raise ValueError(f'双口径当日行情覆盖只有 {coverage:.0%}，暂缓更新')
+        ready = ranks if day.date() == today and trading_month_end(today) else None
+        advance(state, str(day.date()), raws, adjs, ready)
+        for code, (_, close) in adjs.items():
+            state['anchors'][code] = [str(day.date()), close]
+    state['source'] = '腾讯证券收盘日线'
+    state['summary'] = summary(state)
+    with closing(database()) as db:
+        persist(db, state, previous)
+    return f'已同步 {today} 收盘行情与模拟账本'
+
+
+def next_dates(now):
+    day = now.date()
+    while day.year <= 2027 and not trading_month_end(day):
+        day += timedelta(days=1)
+    if day.year > 2027:
+        return {}
+    sale = next_session(day)
+    purchase = next_session(sale)
+    return {'signal': str(day), 'sell': str(sale), 'buy': str(purchase)}
+
+
+def serve(port):
+    status = {'message': '等待首次收盘行情同步', 'updated_at': None}
+    stop = Event()
+
+    def watcher():
+        successful_date = None
+        while not stop.is_set():
+            now = datetime.now(CHINA)
+            if now.date() != successful_date and now.hour >= 18 and planned_session(now.date()):
+                status.update(message='正在核对收盘行情', updated_at=now.isoformat(timespec='seconds'))
+                try:
+                    status.update(message=forward(now), updated_at=datetime.now(CHINA).isoformat(timespec='seconds'))
+                    successful_date = now.date()
+                except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as exc:
+                    LOG.exception('Paper update failed')
+                    status.update(message=f'同步暂缓，将自动重试。{exc}', updated_at=now.isoformat(timespec='seconds'))
+                    stop.wait(600)
+            stop.wait(60)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.split('?', 1)[0]
+            if path == '/':
+                self.respond(PAGE.read_bytes(), 'text/html; charset=utf-8')
+            elif path == '/api/state':
+                with closing(database()) as db:
+                    state = load(db)
+                if state:
+                    state['summary'] = summary(state)
+                replays = []
+                for sample in SAMPLES:
+                    source = OUTPUT / f'{sample}.json'
+                    if source.is_file():
+                        replays.append(json.loads(source.read_text(encoding='utf-8')))
+                now = datetime.now(CHINA)
+                data = {'forward': state, 'replays': replays, 'status': status, 'calendar': next_dates(now), 'labels': BOOKS}
+                self.respond(json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), 'application/json; charset=utf-8')
+            else:
+                self.send_error(404)
+
+        def respond(self, data, kind):
+            self.send_response(200)
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, _message, *_args):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', port), Handler) as server:
+        Thread(target=watcher, name='paper-watch', daemon=True).start()
+        print(f'Paper trading dashboard: http://127.0.0.1:{port}', flush=True)
+        try:
+            server.serve_forever()
+        finally:
+            stop.set()
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=['replay', 'sync', 'serve'])
+    parser.add_argument('--port', type=int, default=8766)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    if args.command == 'replay':
+        replay_all()
+    elif args.command == 'sync':
+        print(forward(datetime.now(CHINA), prepare_preview=True))
+    else:
+        serve(args.port)
+
+
+if __name__ == '__main__':
+    main()

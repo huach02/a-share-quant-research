@@ -1,0 +1,118 @@
+"""Use verified local archives for replay and Tencent daily bars for the forward book."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta, timezone
+from hashlib import sha256
+import json
+
+import numpy as np
+import pandas as pd
+
+from download_fundamental_inputs import HOLDOUT_CACHE, HOLDOUT_CODES, HOLDOUT_CONVERSION, MID_CACHE, MID_CODES, codes
+from download_lot_quotes import CACHE
+from download_panel import fetch
+from run_factor_forward_check import read_quotes
+from run_fundamental_transfer import midcap_bars
+
+
+CHINA = timezone(timedelta(hours=8), 'Asia/Shanghai')
+SSE_2027 = [('01-01', '01-03'), ('02-05', '02-13'), ('04-03', '04-05'), ('05-01', '05-05'),
+            ('06-09', '06-09'), ('09-15', '09-15'), ('10-01', '10-07')]
+COLUMNS = ['date', 'open', 'close', 'high', 'low', 'volume']
+SAMPLES = {'third_2025': (HOLDOUT_CACHE, HOLDOUT_CODES, HOLDOUT_CONVERSION),
+           'mid_2025': (MID_CACHE, MID_CODES, None), 'mid_2026': (MID_CACHE, MID_CODES, None)}
+MEMBERS = tuple(code for code in codes(HOLDOUT_CODES) if code != HOLDOUT_CONVERSION['from']) + (HOLDOUT_CONVERSION['to'],)
+
+
+def planned_session(day):
+    if day.weekday() >= 5:
+        return False
+    if day.year != 2027:
+        return day.year == 2026 and day.month == 12
+    return not any(left <= day.strftime('%m-%d') <= right for left, right in SSE_2027)
+
+
+def next_session(day):
+    next_day = day + timedelta(days=1)
+    while next_day <= date(2027, 12, 31):
+        if planned_session(next_day):
+            return next_day
+        next_day += timedelta(days=1)
+    return None
+
+
+def trading_month_end(day):
+    following = next_session(day)
+    return planned_session(day) and following is not None and following.month != day.month
+
+
+def symbol(code):
+    return ('sh' if code.startswith('6') else 'sz') + code
+
+
+def online_series(ticker, first, last, mode=''):
+    key = 'hfqday' if mode else 'day'
+    payload = fetch(ticker, first, last, mode)
+    rows = payload.get(key, [])
+    if not rows and payload:
+        raise ValueError(f'{ticker} did not return {key}')
+    frame = pd.DataFrame([row[:6] for row in rows], columns=COLUMNS)
+    frame['date'] = pd.to_datetime(frame['date'], format='%Y-%m-%d')
+    frame = frame.set_index('date').sort_index().loc[str(first):str(last)]
+    frame = frame.apply(pd.to_numeric, errors='raise')
+    if (not frame.index.is_unique or not np.isfinite(frame).all().all() or
+            frame[['open', 'close', 'high', 'low']].le(0).any().any() or frame['volume'].lt(0).any()):
+        raise ValueError(f'Invalid daily series for {ticker}')
+    return frame
+
+
+def online_quotes(first, last, market, universe, anchors):
+    def get(code):
+        ticker = symbol(code)
+        raw = online_series(ticker, first, last).reindex(market.index)
+        adjusted = online_series(ticker, first, last, 'hfq').reindex(market.index)
+        if code in anchors:
+            stamp, value = anchors[code]
+            overlapping = adjusted.close.get(pd.Timestamp(stamp))
+            if overlapping is None or not np.isfinite(overlapping) or overlapping <= 0:
+                raise ValueError(f'Cannot check the adjusted-price anchor for {code} on {stamp}')
+            adjusted[['open', 'close', 'high', 'low']] *= value / overlapping
+        return code, raw, adjusted
+
+    with ThreadPoolExecutor(max_workers=3) as jobs:
+        observed = list(jobs.map(get, sorted(universe)))
+    return {code: quotes for code, quotes, _ in observed}, {code: quotes for code, _, quotes in observed}
+
+
+def replay_quotes(sample):
+    source, cohort, conversion = SAMPLES[sample]
+    adjusted, market = midcap_bars(source, cohort, conversion)
+    folder = CACHE / sample
+    manifest = json.loads((folder / 'snapshot.json').read_text(encoding='utf-8'))
+    raw = {}
+    for code in adjusted:
+        name = f'{symbol(code)}_raw.csv'
+        if name not in manifest:
+            if conversion and code == conversion['from']:
+                continue
+            raise ValueError(f'Missing archive entry for {name}')
+        path = folder / name
+        if sha256(path.read_bytes()).hexdigest() != manifest[name]:
+            raise ValueError(f'Invalid raw daily checksum for {name}')
+        raw[code] = read_quotes(path).reindex(market.index)
+    return raw, adjusted, market
+
+
+def session_quotes(series, day):
+    prices = {}
+    for code, frame in series.items():
+        values = frame.loc[day, ['open', 'close', 'volume']]
+        if values.notna().all() and (values > 0).all():
+            prices[code] = (float(values.open), float(values.close))
+    return prices
+
+
+def previous_month_signal(day, calendar):
+    before = calendar[calendar.to_period('M') < day.to_period('M')]
+    if not len(before):
+        raise ValueError('Previous monthly closing session is missing')
+    return before[-1]
