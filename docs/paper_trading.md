@@ -12,6 +12,8 @@
 
 独立的「整手补仓对照」使用等权量价账户的同一组目标股票，并允许在信号定量时有限补一手。看板“执行实验”显示同一信号下的五段回放结果和两档滑点。[执行复盘](paper_execution_upgrade.md)
 
+「周度检查＋换仓门槛」账户在月末与月频组使用同一套启动信号，之后按实际交易周检查。有至少两只连续进入买入区的股票、两只连续跌出保留区的持仓且满足冷却期时，才在非月末提前调整。[频率方案与六段回放](paper_rebalance_frequency.md)
+
 订单兑现读取 `data/raw/paper_disclosures/contracts.csv` 和 `data/raw/paper_disclosures/coverage.csv`。可从仓库中的空表模板复制。合同只接收正式签约与取消版本，证券代码结合唯一合同编号去重，保留出处和公告时间。金额取上市公司可归属部分，按履约期折算未来十二个月合同量，除以当时已披露的近四季营收。月末 15:00 以后公开的信息留待后续信号。
 
 - `contracts.csv` 的 `event_id` 在同一股票内标识合同。`status` 用 `signed` 或 `cancelled`，取消行可以留空金额与期限。`attributed_yuan` 用人民币元，`months` 用月。

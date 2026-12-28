@@ -45,10 +45,15 @@
     <button id="forward" aria-pressed="true">前向模拟盘</button>
     <button id="replay" aria-pressed="false">历史回放</button>
     <button id="execution" aria-pressed="false">执行实验</button>
+    <button id="frequency" aria-pressed="false">调仓频率</button>
     <select id="sample" aria-label="历史样本" hidden></select>
     <select id="slippage" aria-label="模拟滑点" hidden>
       <option value="10">单边滑点 10 bp</option>
       <option value="20">单边滑点 20 bp</option>
+    </select>
+    <select id="phase" aria-label="频率样本阶段" hidden>
+      <option value="review">2026 年复核</option>
+      <option value="selection">2023–2025 年开发</option>
     </select>
   </nav>
   <p id="info" class="muted"></p>
@@ -86,18 +91,23 @@
     <p class="note muted">买入意向完成率按取整前的目标缺口计算。历史回放与前向成交独立记录。</p>
     <div id="execution-results" class="table-wrap"></div>
   </section>
+  <section class="panel" id="frequency-panel" hidden>
+    <div class="section-head"><h2>调仓频率对照</h2></div>
+    <p class="note muted">各组沿用相同股票池、因子、资金及成交约束。双周 A 与 B 只错开起始周。</p>
+    <div id="frequency-results" class="table-wrap"></div>
+  </section>
 </main>
 <script>
 const byId = id => document.getElementById(id);
-const colors = {candidate:'#6ae4c1', downside:'#9bb8ff', control:'#f5bd7f', resilience:'#a1da83', repair:'#f793bd', contracts:'#c5a3ff',near_lot:'#f6df82'};
-const sampleNames = {large_2023:'大盘组 · 2023', large_2024:'大盘组 · 2024', third_2025:'第三组 · 2025', mid_2025:'中盘组 · 2025', mid_2026:'中盘组 · 2026'};
+const colors = {candidate:'#6ae4c1', downside:'#9bb8ff', control:'#f5bd7f', resilience:'#a1da83', repair:'#f793bd', contracts:'#c5a3ff',near_lot:'#f6df82',weekly_review:'#8cdaff'};
+const sampleNames = {large_2023:'大盘组 · 2023', large_2024:'大盘组 · 2024', third_2025:'第三组 · 2025', mid_2025:'中盘组 · 2025', mid_2026:'中盘组 · 2026',large_2026:'大盘组 · 2026'};
 const number = new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 const yuan = value => '¥' + number.format(value);
 const pct = value => (100 * value).toFixed(2) + '%';
 const positive = value => value < 0 ? 'negative' : value > 0 ? 'positive' : '';
 let data;
 const initialMode = new URLSearchParams(location.search).get('view');
-let mode = ['replay','execution'].includes(initialMode) ? initialMode : 'forward';
+let mode = ['replay','execution','frequency'].includes(initialMode) ? initialMode : 'forward';
 
 function node(tag, value, className) {
   const result = document.createElement(tag);
@@ -162,8 +172,21 @@ function draw(history, keys) {
 function render() {
   if (!data) return;
   byId('status').textContent = data.status.message;
-  byId('book-view').hidden = mode === 'execution';
+  byId('book-view').hidden = ['execution','frequency'].includes(mode);
   byId('execution-panel').hidden = mode !== 'execution';
+  byId('frequency-panel').hidden = mode !== 'frequency';
+  if (mode === 'frequency') {
+    const study = data.frequency;
+    const slip = Number(byId('slippage').value);
+    const phase = byId('phase').value;
+    const rows = (study?.metrics || []).filter(x => x.slippage === slip && x.stage === phase);
+    const verdict = study?.decision.passed ? '提频候选通过历史复核' : '提频候选进入并行观察，月频作为基准';
+    byId('info').textContent = study ? verdict : '等待生成频率回放';
+    table(byId('frequency-results'), ['样本','调仓频率','累计净收益','最大回撤','年化双边换手','有尝试的批次','费用'],
+      rows.map(x => [sampleNames[x.sample] || x.sample,study.labels[x.strategy],pct(x.net),pct(x.drawdown),
+        `${x.turnover.toFixed(2)} 倍`,String(x.rebalance_batches),yuan(x.fees)]), '暂无频率研究结果。');
+    return;
+  }
   if (mode === 'execution') {
     const stats = data.execution;
     const slip = Number(byId('slippage').value);
@@ -206,6 +229,11 @@ function render() {
     if (mode === 'forward' && ['resilience','repair'].includes(key)) {
       card.append(node('p', observed ? `${observed.mode} · 覆盖 ${observed.verified}/${observed.eligible}` : '等待首次月末因子信号','muted'));
     }
+    const schedule = data.cadence?.[key];
+    if (mode === 'forward' && schedule) {
+      const label = schedule.last_signal ? '下次检查' : '首个共同信号';
+      card.append(node('p', schedule.next.signal ? `${label} ${schedule.next.signal}` : '等待后续交易日历','muted'));
+    }
     const list = node('ul');
     [['现金',book ? yuan(book.cash) : '—'],['持仓',book ? `${book.positions} 只` : '—'],
       ['最大回撤',stats ? pct(stats.drawdown) : '—'],['订单成交',stats ? `${stats.fills} / ${stats.attempts}` : '—'],
@@ -221,7 +249,7 @@ function render() {
   const book = state?.books[chosen], preview = state?.preview || {};
   const target = book && Object.keys(book.targets).length ? book.targets
     : (['candidate','near_lot'].includes(chosen) ? preview.target : preview.overlays?.[chosen]) || {};
-  byId('holding-note').textContent = Object.keys(book?.targets || {}).length ? `最近月末信号 ${state.last_signal}`
+  byId('holding-note').textContent = Object.keys(book?.targets || {}).length ? `最近信号 ${book.last_signal || state.last_signal}`
     : Object.keys(target).length ? `${preview.date} 预览，月末重新计算` : '等待月末生成目标仓位';
   const positions = [...new Set([...Object.keys(book?.units || {}),...Object.keys(target)])];
   table(byId('positions'), ['代码','持仓估值','目标权重'], positions.map(code => [code,
@@ -238,9 +266,10 @@ function render() {
 
 function selectMode(value) {
   mode = value;
-  ['forward','replay','execution'].forEach(key => byId(key).setAttribute('aria-pressed',key === mode));
+  ['forward','replay','execution','frequency'].forEach(key => byId(key).setAttribute('aria-pressed',key === mode));
   byId('sample').hidden = mode !== 'replay';
-  byId('slippage').hidden = mode !== 'execution';
+  byId('slippage').hidden = !['execution','frequency'].includes(mode);
+  byId('phase').hidden = mode !== 'frequency';
   render();
 }
 async function refresh() {
@@ -252,8 +281,8 @@ async function refresh() {
     selectMode(mode);
   } catch (error) { byId('status').textContent = '暂时无法读取本地账本。' + error.message; }
 }
-['forward','replay','execution'].forEach(key => byId(key).onclick = () => selectMode(key));
-byId('portfolio').onchange = byId('sample').onchange = byId('slippage').onchange = render;
+['forward','replay','execution','frequency'].forEach(key => byId(key).onclick = () => selectMode(key));
+byId('portfolio').onchange = byId('sample').onchange = byId('slippage').onchange = byId('phase').onchange = render;
 window.addEventListener('resize',render); refresh(); window.setInterval(refresh,30000);
 </script>
 </body>

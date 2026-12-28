@@ -12,6 +12,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from paper_signals import contract_intensity
+from paper_frequency import FORWARD_FREQUENCY
 from paper_strategy import SIGNAL_BOOKS, advance, initial_state
 import run_paper
 
@@ -32,7 +33,7 @@ class PaperSignalTest(unittest.TestCase):
         self.assertEqual(books['contracts']['pending'], [])
         advance(state, '2027-01-04', price, price)
         advance(state, '2027-01-05', price, price)
-        self.assertEqual({row['book'] for row in state['orders']}, set(books) - {'contracts'})
+        self.assertEqual({row['book'] for row in state['orders']}, set(books) - {'contracts'} - FORWARD_FREQUENCY.keys())
         with patch.object(run_paper, 'contract_intensity', return_value=base.iloc[:40].astype(float)):
             accepted, status = run_paper.contract_observation(codes, date(2027, 1, 29))
         self.assertEqual(status['mode'], '启用')

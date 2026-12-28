@@ -6,6 +6,7 @@ from math import floor, isfinite
 import pandas as pd
 
 from additional_factors import make_additional_features
+from paper_frequency import FORWARD_FREQUENCY, LABELS as FREQUENCY_LABELS
 from portfolio import blend_weights, select_weights
 from research_panel import factor_scores, make_features
 from trading_costs import TradingCosts
@@ -20,7 +21,8 @@ CORE_FACTORS = ['momentum_12_1', 'momentum_6_1', 'reversal_1m', 'low_idio_vol']
 BOOKS = {'candidate': '等权量价', 'downside': '下行波动配权', 'control': '换股数匹配对照'}
 SIGNAL_BOOKS = {'resilience': '下跌日抗压', 'repair': '急跌后修复', 'contracts': '订单兑现'}
 EXECUTION_BOOKS = {'near_lot': '整手补仓对照'}
-FORWARD_BOOKS = {**BOOKS, **SIGNAL_BOOKS, **EXECUTION_BOOKS}
+FORWARD_BOOKS = {**BOOKS, **SIGNAL_BOOKS, **EXECUTION_BOOKS,
+                 **{key: FREQUENCY_LABELS[mode] + '对照' for key, mode in FORWARD_FREQUENCY.items()}}
 FEES = TradingCosts(2.5, 5, 10)
 RETRYABLE = {'缺少当日可交易行情', '开盘越过价格保护线'}
 
@@ -155,7 +157,8 @@ def fill(account, order, day, raw, adjusted):
             'status': '部分成交' if not order['all'] and shares < order['shares'] else '模拟成交'}
 
 
-def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selected=None, signal_ranks=None):
+def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selected=None, signal_ranks=None,
+            scheduled_ranks=None):
     if state['last'] and day <= state['last']:
         return
     row = {'date': day, 'books': {}}
@@ -188,6 +191,9 @@ def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selecte
                              'turnover': traded / nav}
     if ranks is not None:
         record_targets(state, day, raw, adjusted, ranks, exposure, selected, signal_ranks)
+    for key, (scores, risk) in (scheduled_ranks or {}).items():
+        target = targets_for(key, state['books'][key], scores, risk, exposure=exposure)
+        queue_targets(state, key, day, target, raw, adjusted)
     state['history'].append(row)
     state['last'] = day
 
@@ -199,6 +205,8 @@ def record_targets(state, day, raw, adjusted, ranks, exposure=EXPOSURE, selected
         selected = select_weights(scores, candidate['units'], NAME_COUNT, RETAIN_RANK)
     replacements = len(set(selected.index).difference(candidate['targets']))
     for key, account in state['books'].items():
+        if key in FORWARD_FREQUENCY:
+            continue
         if key == 'control':
             target = matched_control(scores.index, account['targets'], replacements, day)
         elif key in SIGNAL_BOOKS:
@@ -208,8 +216,14 @@ def record_targets(state, day, raw, adjusted, ranks, exposure=EXPOSURE, selected
             target = targets_for(key, account, ranking, risk, exposure=exposure)
         else:
             target = targets_for(key, account, scores, risk, selected, exposure=exposure)
-        account['targets'] = target
-        audit = []
-        account['pending'].extend(plan(account, day, target, raw, adjusted, audit))
-        state.setdefault('intents', []).extend({'book': key, **entry} for entry in audit)
+        queue_targets(state, key, day, target, raw, adjusted)
     state['last_signal'] = day
+
+
+def queue_targets(state, key, day, target, raw, adjusted):
+    account = state['books'][key]
+    account['targets'] = target
+    account['last_signal'] = day
+    audit = []
+    account['pending'].extend(plan(account, day, target, raw, adjusted, audit))
+    state.setdefault('intents', []).extend({'book': key, **entry} for entry in audit)

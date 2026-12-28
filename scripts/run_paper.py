@@ -13,7 +13,8 @@ import pandas as pd
 
 from download_panel import ROOT
 from paper_data import (CHINA, MEMBERS, SAMPLES, next_session, online_quotes, online_series, planned_session,
-                        previous_month_signal, replay_quotes, session_quotes, trading_month_end)
+                        previous_month_signal, replay_quotes, session_quotes)
+from paper_frequency import FORWARD_FREQUENCY, LABELS as FREQUENCY_LABELS, cadence_due, checkpoints, prior_week
 from paper_signals import OVERLAY_COVERAGE, close_matrix, contract_intensity, market_state, overlay, shock_factors
 from paper_strategy import (CAPITAL, EXECUTION_BOOKS, FORWARD_BOOKS, SIGNAL_BOOKS, VOLUME_FACTOR, advance, date_ranks,
                             factor_inputs, factor_ranks, initial_state, new_account, targets_for)
@@ -201,7 +202,12 @@ def forward(now, *, prepare_preview=False):
     if state is not None and state['last'] >= str(today):
         return '当日行情与账本已同步'
     previous = state['last'] if state else None
-    pending_history = trading_month_end(today) or prepare_preview or state is None
+    following = next_session(today)
+    date_points = checkpoints(today, following)
+    month_signal = 'monthly' in date_points
+    cadence_point = any(mode in date_points for mode in FORWARD_FREQUENCY.values())
+    preview_monthly = month_signal or prepare_preview or state is None
+    pending_history = preview_monthly or cadence_point
     first = today - timedelta(days=550 if pending_history else 130)
     if previous:
         first = min(first, date.fromisoformat(previous) - timedelta(days=5))
@@ -237,26 +243,37 @@ def forward(now, *, prepare_preview=False):
     except (OSError, ValueError, KeyError) as exc:
         LOG.warning('Breadth monitoring postponed: %s', exc)
         state['market_warning'] = '全池行情未齐，显示最近一次可核验数据'
-    signals = None
+    signals, ranks, scheduled = None, None, {}
     if pending_history:
-        ranks = date_ranks(factor_inputs(adjusted, market), day_today, previous_month_signal(day_today, market.index))
+        inputs = factor_inputs(adjusted, market)
+        ranks = date_ranks(inputs, day_today, previous_month_signal(day_today, market.index))
+        if cadence_point or month_signal:
+            previous_scores = None
+            if not month_signal and 'weekly_guarded' in FORWARD_FREQUENCY.values():
+                previous_week = prior_week(day_today, market.index)
+                if previous_week is not None:
+                    previous_scores, _ = date_ranks(inputs, previous_week, previous_month_signal(previous_week, market.index))
+            scheduled = {key: ranks for key, mode in FORWARD_FREQUENCY.items()
+                         if cadence_due(mode, day_today, following, state['books'][key], ranks[0], previous_scores, market.index)}
+    if preview_monthly:
         signals, descriptions = prospective_ranks(ranks[0], adjusted, market, day_today)
         state['research'] = {'date': str(today), 'scores': descriptions}
         state['preview'] = {'date': str(today), 'target': targets_for('candidate', state['books']['candidate'], *ranks)}
         state['preview']['overlays'] = {key: targets_for(key, state['books'][key], scores, ranks[1])
                                         for key, scores in signals.items()}
-    else:
-        ranks = None
     for day in dates:
         raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
-        if day.date() < today and trading_month_end(day.date()):
-            state['skipped'].append(f'{day.date()} 收盘未在线，未补生成调仓指令')
+        if day.date() < today:
+            missed = checkpoints(day.date(), next_session(day.date()))
+            if 'monthly' in missed or any(mode in missed for mode in FORWARD_FREQUENCY.values()):
+                state['skipped'].append(f'{day.date()} 收盘未在线，未补生成调仓指令')
         if pending_history and day.date() == today:
             coverage = len(raws.keys() & adjs.keys()) / len(MEMBERS)
             if coverage < .90:
                 raise ValueError(f'双口径当日行情覆盖只有 {coverage:.0%}，暂缓更新')
-        ready = ranks if day.date() == today and trading_month_end(today) else None
-        advance(state, str(day.date()), raws, adjs, ready, signal_ranks=signals if ready is not None else None)
+        ready = ranks if day.date() == today and month_signal else None
+        advance(state, str(day.date()), raws, adjs, ready, signal_ranks=signals if ready is not None else None,
+                scheduled_ranks=scheduled if day.date() == today else None)
         for code, (_, close) in adjs.items():
             state['anchors'][code] = [str(day.date()), close]
     state['source'] = '腾讯证券收盘日线'
@@ -266,9 +283,10 @@ def forward(now, *, prepare_preview=False):
     return f'已同步 {today} 收盘行情与模拟账本'
 
 
-def next_dates(now):
+def next_dates(now, mode='monthly', *, start_after=None):
     day = now.date()
-    while day.year <= 2027 and not trading_month_end(day):
+    while day.year <= 2027 and (start_after and str(day) <= start_after or
+                               not planned_session(day) or mode not in checkpoints(day, next_session(day))):
         day += timedelta(days=1)
     if day.year > 2027:
         return {}
@@ -318,9 +336,17 @@ def serve(port):
                 _, orders_ready = contract_observation(MEMBERS, now.date())
                 path = OUTPUT / 'execution_upgrade.json'
                 execution = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else None
+                study = OUTPUT / 'frequency_study.json'
+                frequency = json.loads(study.read_text(encoding='utf-8')) if study.is_file() else None
+                cadence = {}
+                for key, mode in FORWARD_FREQUENCY.items():
+                    book = state['books'].get(key, {}) if state else {}
+                    last = book.get('last_signal')
+                    cadence[key] = {'mode': FREQUENCY_LABELS[mode], 'last_signal': last,
+                                    'next': next_dates(now, mode if last else 'monthly', start_after=state['last'] if state else None)}
                 data = {'forward': state, 'replays': replays, 'status': status, 'calendar': next_dates(now),
                         'labels': FORWARD_BOOKS, 'market': latest_watch or archived_observation(), 'contracts': orders_ready,
-                        'execution': execution}
+                        'execution': execution, 'frequency': frequency, 'cadence': cadence}
                 self.respond(json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), 'application/json; charset=utf-8')
             else:
                 self.send_error(404)

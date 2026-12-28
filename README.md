@@ -40,3 +40,5 @@ BaoStock 的 Python SDK 以 BSD 许可发布，历史行情可以免费查询。
 [2027 年前向研究](docs/2027_market_research.md)记录年末市场判断、因子定义与同口径压力回放。前向模拟盘并行记录下跌日抗压和急跌后修复组合，订单兑现组合在可核验披露满足要求后启动。
 
 [执行复盘](docs/paper_execution_upgrade.md)比较整手补仓和一次买单重试，并保存前向执行对照的运行方法。
+
+[调仓频率研究](docs/paper_rebalance_frequency.md)比较月频、两种双周起始相位、周频和有换仓门槛的周度检查。
