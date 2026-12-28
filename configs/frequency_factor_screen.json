@@ -1,0 +1,13 @@
+{
+  "selection_start": "2021-01-01",
+  "evaluation_start": "2023-01-01",
+  "commission_bps": 2.5,
+  "minimum_commission": 5.0,
+  "minimum_weight_change": 0.005,
+  "scenarios": {
+    "small": {"initial_cash": 50000, "slippage_bps": 5},
+    "base": {"initial_cash": 200000, "slippage_bps": 5},
+    "large": {"initial_cash": 1000000, "slippage_bps": 5},
+    "stress": {"initial_cash": 200000, "slippage_bps": 15}
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "cohort": "configs/cohort_510300_2019.csv",
+  "data_start": "2019-01-01",
+  "signal_start": "2020-04-01",
+  "evaluation_start": "2023-01-01",
+  "holdout_start": "2024-01-01",
+  "end_date": "2025-12-31",
+  "min_train_months": 24,
+  "target_names": 10,
+  "retain_rank": 15,
+  "cost_bps_per_side": [0, 10, 25, 50],
+  "baseline_cost_bps": 25,
+  "opening_gap_guard": 0.095,
+  "conversion": {"from": "600837", "to": "601211", "date": "2025-03-17", "shares_per_share": 0.62}
+}

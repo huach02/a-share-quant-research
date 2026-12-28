@@ -1,0 +1,10 @@
+{
+  "symbol": "sh.600000",
+  "start_date": "2020-01-01",
+  "end_date": "2025-12-31",
+  "fast_window": 20,
+  "slow_window": 60,
+  "development_end": "2023-12-31",
+  "validation_end": "2024-12-31",
+  "final_test_start": "2025-01-01"
+}
