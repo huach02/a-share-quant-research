@@ -17,12 +17,18 @@ RETAIN_RANK = 15
 VOLUME_FACTOR = 'volume_pressure'
 CORE_FACTORS = ['momentum_12_1', 'momentum_6_1', 'reversal_1m', 'low_idio_vol']
 BOOKS = {'candidate': '等权量价', 'downside': '下行波动配权', 'control': '换股数匹配对照'}
+SIGNAL_BOOKS = {'resilience': '下跌日抗压', 'repair': '急跌后修复', 'contracts': '订单兑现'}
+FORWARD_BOOKS = {**BOOKS, **SIGNAL_BOOKS}
 FEES = TradingCosts(2.5, 5, 10)
 
 
+def new_account():
+    return {'cash': CAPITAL, 'units': {}, 'marks': {}, 'pending': [], 'targets': {}}
+
+
 def initial_state(day, mode):
-    books = {key: {'cash': CAPITAL, 'units': {}, 'marks': {}, 'pending': [], 'targets': {}}
-             for key in BOOKS}
+    names = FORWARD_BOOKS if mode == 'forward' else BOOKS
+    books = {key: new_account() for key in names}
     return {'mode': mode, 'start': day, 'last': None, 'books': books, 'history': [], 'orders': [],
             'last_signal': None, 'preview': {}, 'skipped': []}
 
@@ -134,7 +140,7 @@ def fill(account, order, day, raw, adjusted):
             'status': '部分成交' if not order['all'] and shares < order['shares'] else '模拟成交'}
 
 
-def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selected=None):
+def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selected=None, signal_ranks=None):
     if state['last'] and day <= state['last']:
         return
     row = {'date': day, 'books': {}}
@@ -162,12 +168,12 @@ def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selecte
         row['books'][key] = {'nav': nav, 'cash': account['cash'], 'positions': len(account['units']), 'stale': stale,
                              'turnover': traded / nav}
     if ranks is not None:
-        record_targets(state, day, raw, adjusted, ranks, exposure, selected)
+        record_targets(state, day, raw, adjusted, ranks, exposure, selected, signal_ranks)
     state['history'].append(row)
     state['last'] = day
 
 
-def record_targets(state, day, raw, adjusted, ranks, exposure=EXPOSURE, selected=None):
+def record_targets(state, day, raw, adjusted, ranks, exposure=EXPOSURE, selected=None, signal_ranks=None):
     scores, risk = ranks
     candidate = state['books']['candidate']
     if selected is None:
@@ -176,6 +182,11 @@ def record_targets(state, day, raw, adjusted, ranks, exposure=EXPOSURE, selected
     for key, account in state['books'].items():
         if key == 'control':
             target = matched_control(scores.index, account['targets'], replacements, day)
+        elif key in SIGNAL_BOOKS:
+            if not signal_ranks or key not in signal_ranks:
+                continue
+            ranking = signal_ranks[key]
+            target = targets_for(key, account, ranking, risk, exposure=exposure)
         else:
             target = targets_for(key, account, scores, risk, selected, exposure=exposure)
         account['targets'] = target

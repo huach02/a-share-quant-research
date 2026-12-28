@@ -14,8 +14,9 @@ import pandas as pd
 from download_panel import ROOT
 from paper_data import (CHINA, MEMBERS, SAMPLES, next_session, online_quotes, online_series, planned_session,
                         previous_month_signal, replay_quotes, session_quotes, trading_month_end)
-from paper_strategy import (BOOKS, CAPITAL, VOLUME_FACTOR, advance, date_ranks, factor_inputs, factor_ranks,
-                            initial_state, targets_for)
+from paper_signals import OVERLAY_COVERAGE, close_matrix, contract_intensity, market_state, overlay, shock_factors
+from paper_strategy import (CAPITAL, FORWARD_BOOKS, SIGNAL_BOOKS, VOLUME_FACTOR, advance, date_ranks, factor_inputs,
+                            factor_ranks, initial_state, new_account, targets_for)
 
 
 OUTPUT = ROOT / 'reports/local/paper'
@@ -25,9 +26,9 @@ LOG = logging.getLogger('paper')
 
 def summary(state):
     result = {}
-    for key in BOOKS:
-        values = pd.Series([CAPITAL, *(row['books'][key]['nav'] for row in state['history'])])
-        daily = [row['books'][key] for row in state['history']]
+    for key in state['books']:
+        daily = [row['books'][key] for row in state['history'] if key in row['books']]
+        values = pd.Series([CAPITAL, *(row['nav'] for row in daily)])
         orders = [row for row in state['orders'] if row['book'] == key]
         result[key] = {'return': float(values.iloc[-1] / CAPITAL - 1),
                        'drawdown': float((values / values.cummax() - 1).min()),
@@ -42,16 +43,20 @@ def replay(sample):
     raw, adjusted, market = replay_quotes(sample)
     dates = market.index[market.index.year == int(sample[-4:])]
     state = initial_state(str(dates[0].date()), 'replay')
+    state['books'].update({key: new_account() for key in SIGNAL_BOOKS if key != 'contracts'})
     inputs = factor_inputs(adjusted, market)
+    factors = shock_factors(close_matrix(adjusted), market)
     signals = {}
     for position, day in enumerate(dates):
         # The last observation cannot establish the next session from the archive alone.
         month_end = position + 1 < len(dates) and dates[position + 1].month != day.month
         raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
         ranks = date_ranks(inputs, day, previous_month_signal(day, market.index)) if month_end else None
+        variations = None
         if ranks is not None:
             signals[day] = ranks[0]
-        advance(state, str(day.date()), raws, adjs, ranks)
+            variations, _ = price_signal_ranks(ranks[0], factors, day)
+        advance(state, str(day.date()), raws, adjs, ranks, signal_ranks=variations)
     state.update({'source': '本地历史归档', 'sample': sample, 'summary': summary(state),
                   'factors': diagnose_factors(dates, adjusted, inputs, signals)})
     return state
@@ -123,9 +128,73 @@ def persist(db, state, previous):
     db.commit()
 
 
-def forward(now, *, prepare_preview=False):
+def adapt_forward_state():
     with closing(database()) as db:
+        db.execute('BEGIN IMMEDIATE')
         state = load(db)
+        if not state or all(key in state['books'] for key in SIGNAL_BOOKS):
+            return state
+        for key in SIGNAL_BOOKS:
+            if key not in state['books']:
+                state['books'][key] = new_account()
+                if state['history']:
+                    state['history'][-1]['books'][key] = {'nav': CAPITAL, 'cash': CAPITAL, 'positions': 0,
+                                                         'stale': 0, 'turnover': 0.}
+        db.execute('UPDATE account SET state = ? WHERE id = 1', (json.dumps(state, ensure_ascii=False, allow_nan=False),))
+        db.commit()
+        return state
+
+
+def market_observation(adjusted, volume, day):
+    closes = close_matrix(adjusted)
+    reading = market_state(closes, volume).loc[day]
+    if reading.isna().any() or closes.loc[day].count() < .90 * len(MEMBERS):
+        raise ValueError('市场宽度或成交量历史不足')
+    return {'date': str(day.date()), 'source': '腾讯证券', 'breadth': float(reading.breadth),
+            'breadth_5': float(reading.breadth_5), 'volume_ratio': float(reading.volume_ratio), 'weak': bool(reading.weak)}
+
+
+def archived_observation():
+    path = ROOT / 'reports/local/forward_research/market.json'
+    if not path.is_file():
+        return None
+    archive = json.loads(path.read_text(encoding='utf-8'))
+    return {'date': archive['asof'], 'source': archive['source'], 'breadth': archive['cohort_breadth_above_20d'],
+            'breadth_5': archive['cohort_breadth_5d'], 'volume_ratio': archive['csi500_volume_5d_to_60d'],
+            'weak': archive['scenario'] == 'weak'}
+
+
+def contract_observation(codes, day):
+    try:
+        values = contract_intensity(codes, day)
+    except (OSError, ValueError, TypeError) as exc:
+        LOG.warning('Order factor input not ready: %s', exc)
+        return pd.Series(dtype=float), {'mode': '披露文件待核对', 'verified': 0, 'eligible': len(codes)}
+    sufficient = len(values) >= OVERLAY_COVERAGE * len(codes) and values.nunique() > 1
+    return values, {'mode': '启用' if sufficient else '等待可核验披露', 'verified': len(values), 'eligible': len(codes)}
+
+
+def price_signal_ranks(base, factors, day):
+    observations, rankings = {}, {}
+    for key, frame in factors.items():
+        values = frame.loc[day].reindex(base.index)
+        available = int(values.notna().sum())
+        observations[key] = {'mode': '启用' if available >= OVERLAY_COVERAGE * len(base) else '覆盖不足，使用原量价',
+                             'verified': available, 'eligible': len(base)}
+        rankings[key] = overlay(base, values)
+    return rankings, observations
+
+
+def prospective_ranks(base, adjusted, market, day):
+    rankings, observations = price_signal_ranks(base, shock_factors(close_matrix(adjusted), market), day)
+    values, observations['contracts'] = contract_observation(tuple(base.index), day.date())
+    if observations['contracts']['mode'] == '启用':
+        rankings['contracts'] = overlay(base, values)
+    return rankings, observations
+
+
+def forward(now, *, prepare_preview=False):
+    state = adapt_forward_state()
     today = now.date()
     if now.hour < 18 or not planned_session(today):
         return '等待交易日 18:00 后的收盘数据'
@@ -133,10 +202,11 @@ def forward(now, *, prepare_preview=False):
         return '当日行情与账本已同步'
     previous = state['last'] if state else None
     pending_history = trading_month_end(today) or prepare_preview or state is None
-    first = today - timedelta(days=550 if pending_history else 16)
+    first = today - timedelta(days=550 if pending_history else 130)
     if previous:
         first = min(first, date.fromisoformat(previous) - timedelta(days=5))
-    market = online_series('sh000905', first, today)['close'].dropna()
+    index_daily = online_series('sh000905', first, today)
+    market = index_daily.close.dropna()
     if market.empty or market.index[-1].date() != today:
         raise ValueError('行情源尚未返回今日指数收盘数据')
     dates = [day for day in market.index if day.date() >= today or previous and str(day.date()) > previous]
@@ -152,11 +222,29 @@ def forward(now, *, prepare_preview=False):
         anchor_dates = [date.fromisoformat(state['anchors'][code][0]) for code in universe if code in state['anchors']]
         first = min([first, *anchor_dates])
         if first < market.index[0].date():
-            market = online_series('sh000905', first, today)['close'].dropna()
+            index_daily = online_series('sh000905', first, today)
+            market = index_daily.close.dropna()
     raw, adjusted = online_quotes(first, today, market, universe, state['anchors'])
+    monitor = dict(adjusted)
+    day_today = market.index[-1]
+    try:
+        if not pending_history:
+            missing = set(MEMBERS).difference(monitor)
+            _, additional = online_quotes(first, today, market, missing, {}, raw_required=set())
+            monitor.update(additional)
+        state['market_watch'] = market_observation(monitor, index_daily.volume, day_today)
+        state.pop('market_warning', None)
+    except (OSError, ValueError, KeyError) as exc:
+        LOG.warning('Breadth monitoring postponed: %s', exc)
+        state['market_warning'] = '全池行情未齐，显示最近一次可核验数据'
+    signals = None
     if pending_history:
-        ranks = date_ranks(factor_inputs(adjusted, market), market.index[-1], previous_month_signal(market.index[-1], market.index))
+        ranks = date_ranks(factor_inputs(adjusted, market), day_today, previous_month_signal(day_today, market.index))
+        signals, descriptions = prospective_ranks(ranks[0], adjusted, market, day_today)
+        state['research'] = {'date': str(today), 'scores': descriptions}
         state['preview'] = {'date': str(today), 'target': targets_for('candidate', state['books']['candidate'], *ranks)}
+        state['preview']['overlays'] = {key: targets_for(key, state['books'][key], scores, ranks[1])
+                                        for key, scores in signals.items()}
     else:
         ranks = None
     for day in dates:
@@ -168,7 +256,7 @@ def forward(now, *, prepare_preview=False):
             if coverage < .90:
                 raise ValueError(f'双口径当日行情覆盖只有 {coverage:.0%}，暂缓更新')
         ready = ranks if day.date() == today and trading_month_end(today) else None
-        advance(state, str(day.date()), raws, adjs, ready)
+        advance(state, str(day.date()), raws, adjs, ready, signal_ranks=signals if ready is not None else None)
         for code, (_, close) in adjs.items():
             state['anchors'][code] = [str(day.date()), close]
     state['source'] = '腾讯证券收盘日线'
@@ -190,6 +278,7 @@ def next_dates(now):
 
 
 def serve(port):
+    adapt_forward_state()
     status = {'message': '等待首次收盘行情同步', 'updated_at': None}
     stop = Event()
 
@@ -224,7 +313,10 @@ def serve(port):
                     if source.is_file():
                         replays.append(json.loads(source.read_text(encoding='utf-8')))
                 now = datetime.now(CHINA)
-                data = {'forward': state, 'replays': replays, 'status': status, 'calendar': next_dates(now), 'labels': BOOKS}
+                latest_watch = state.get('market_watch') if state else None
+                _, orders_ready = contract_observation(MEMBERS, now.date())
+                data = {'forward': state, 'replays': replays, 'status': status, 'calendar': next_dates(now),
+                        'labels': FORWARD_BOOKS, 'market': latest_watch or archived_observation(), 'contracts': orders_ready}
                 self.respond(json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), 'application/json; charset=utf-8')
             else:
                 self.send_error(404)

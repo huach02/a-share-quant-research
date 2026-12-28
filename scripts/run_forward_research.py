@@ -7,10 +7,10 @@ import json
 import numpy as np
 import pandas as pd
 
-from additional_factors import market_residual
 from download_fundamental_inputs import MID_CACHE
 from download_panel import CACHE, CONFIG, ROOT
 from paper_data import MEMBERS, SAMPLES, archived_raw, online_series, previous_month_signal, replay_quotes, session_quotes, symbol
+from paper_signals import OVERLAY_COVERAGE, close_matrix, market_state, overlay, shock_factors
 from paper_strategy import CAPITAL, EXPOSURE, NAME_COUNT, advance, date_ranks, factor_inputs, initial_state
 from research_panel import load_bars
 from run_factor_forward_check import read_quotes
@@ -21,32 +21,6 @@ CASES = ['large_2023', 'large_2024', *SAMPLES]
 VARIANTS = ['base', 'resilience', 'repair', 'breadth_gate', 'fixed_85']
 FIXED_EXPOSURES = {'base': EXPOSURE, 'resilience': EXPOSURE, 'repair': EXPOSURE, 'fixed_85': .85}
 INDICES = {'csi300': 'sh000300', 'csi500': 'sh000905', 'csi1000': 'sh000852', 'chinext': 'sz399006', 'star50': 'sh000688'}
-
-
-def close_matrix(adjusted):
-    return pd.DataFrame({code: frame.close.where(frame.volume.gt(0)) for code, frame in adjusted.items()})
-
-
-def market_state(closes, volume):
-    average = closes.rolling(20, min_periods=20).mean()
-    participation = closes.gt(average).where(closes.notna() & average.notna())
-    breadth = participation.mean(axis=1).where(participation.count(axis=1).ge(35))
-    turnover = volume.rolling(5, min_periods=5).median() / volume.rolling(60, min_periods=60).median()
-    breadth_5 = breadth.rolling(5, min_periods=5).mean()
-    return pd.DataFrame({'breadth': breadth, 'breadth_5': breadth_5, 'volume_ratio': turnover,
-                         'weak': breadth_5.lt(.50) & turnover.lt(.90)})
-
-
-def shock_factors(closes, market):
-    market_return = market.pct_change(fill_method=None)
-    residual = closes.pct_change(fill_method=None).apply(market_residual, args=(market_return,))
-    # Count clustered selloffs once. The recovery observation is known only after the third close.
-    shock = market_return.le(-.01)
-    new_shock = shock & ~shock.shift(1, fill_value=False).rolling(3, min_periods=1).max().astype(bool)
-    recovery = residual.rolling(3, min_periods=3).sum().where(new_shock.shift(3, fill_value=False), axis=0)
-    resistance = residual.where(market_return.lt(0), axis=0)
-    return {'resilience': resistance.rolling(60, min_periods=12).mean(),
-            'repair': recovery.rolling(63, min_periods=2).mean()}
 
 
 def read_sample(sample):
@@ -65,13 +39,6 @@ def single_book(start):
     state = initial_state(start, 'research')
     state['books'] = {'candidate': state['books']['candidate']}
     return state
-
-
-def overlay(base, factor):
-    eligible = factor.reindex(base.index)
-    if eligible.count() < .80 * len(base):
-        return base
-    return (2 * base + eligible.rank(pct=True).sub(.5).fillna(0.)) / 3
 
 
 def study(sample):
@@ -94,7 +61,7 @@ def study(sample):
                 ranks[key] = (overlay(core, values), risk)
                 coverage = float(values.reindex(core.index).notna().mean())
                 observations.append({'sample': sample, 'date': day, 'factor': key,
-                                     'coverage': coverage, 'used': coverage >= .80})
+                                     'coverage': coverage, 'used': coverage >= OVERLAY_COVERAGE})
         raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
         shared = None
         for name, state in books.items():

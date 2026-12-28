@@ -65,10 +65,12 @@ def online_series(ticker, first, last, mode=''):
     return frame
 
 
-def online_quotes(first, last, market, universe, anchors):
+def online_quotes(first, last, market, universe, anchors, *, raw_required=None):
     def get(code):
         ticker = symbol(code)
-        raw = online_series(ticker, first, last).reindex(market.index)
+        raw = None
+        if raw_required is None or code in raw_required:
+            raw = online_series(ticker, first, last).reindex(market.index)
         adjusted = online_series(ticker, first, last, 'hfq').reindex(market.index)
         if code in anchors:
             stamp, value = anchors[code]
@@ -80,7 +82,7 @@ def online_quotes(first, last, market, universe, anchors):
 
     with ThreadPoolExecutor(max_workers=3) as jobs:
         observed = list(jobs.map(get, sorted(universe)))
-    return {code: quotes for code, quotes, _ in observed}, {code: quotes for code, _, quotes in observed}
+    return {code: quotes for code, quotes, _ in observed if quotes is not None}, {code: quotes for code, _, quotes in observed}
 
 
 def replay_quotes(sample):
