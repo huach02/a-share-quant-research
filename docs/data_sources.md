@@ -1,5 +1,11 @@
 # 数据说明
 
+## 交付版回测
+
+[运行入口](../scripts/run_submission.py)仅使用 BaoStock 行情。历史股票池来自南方中证 500 ETF 2019 年末公开持仓的第 51–100 名。后复权股票日线和中证 500 指数日线保存在 `data/raw/cohort_510500_2019_rank_51_100/`，2025 年不复权开盘价保存在 `data/raw/lot_quotes/third_2025/`。脚本读入时校验各文件的 SHA-256，并记录两个快照清单的哈希。[基金年报](https://www.sse.com.cn/disclosure/fund/announcement/c/2020-03-30/510500_2019_n.pdf#page=149) · [BaoStock API](https://baostock.com/mainContent?file=pythonAPI.md)
+
+BaoStock 接口连接状态与供应方更新会影响首次下载及历史快照的一致性。仓库中的报告保存本次运行的数据指纹。该股票池用于固定样本研究，代表性限于这组历史持仓。[结果与快照](../reports/submission.md)
+
 ## 当前选择
 
 首选接口为 BaoStock `query_history_k_data_plus`，示例使用日线 `frequency="d"`：
