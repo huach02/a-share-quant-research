@@ -57,11 +57,11 @@ def date_ranks(inputs, day, previous_day):
     return scores, inputs[2].loc[day]
 
 
-def targets_for(book, account, scores, risk, selected=None):
+def targets_for(book, account, scores, risk, selected=None, *, exposure=EXPOSURE):
     weights = selected if selected is not None else select_weights(scores, account['units'], NAME_COUNT, RETAIN_RANK)
     if book == 'downside':
         weights = blend_weights(weights, risk)
-    return (weights * EXPOSURE).to_dict()
+    return (weights * exposure).to_dict()
 
 
 def matched_control(eligible, previous, replacements, day):
@@ -134,7 +134,7 @@ def fill(account, order, day, raw, adjusted):
             'status': '部分成交' if not order['all'] and shares < order['shares'] else '模拟成交'}
 
 
-def advance(state, day, raw, adjusted, ranks=None):
+def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selected=None):
     if state['last'] and day <= state['last']:
         return
     row = {'date': day, 'books': {}}
@@ -162,21 +162,22 @@ def advance(state, day, raw, adjusted, ranks=None):
         row['books'][key] = {'nav': nav, 'cash': account['cash'], 'positions': len(account['units']), 'stale': stale,
                              'turnover': traded / nav}
     if ranks is not None:
-        record_targets(state, day, raw, adjusted, ranks)
+        record_targets(state, day, raw, adjusted, ranks, exposure, selected)
     state['history'].append(row)
     state['last'] = day
 
 
-def record_targets(state, day, raw, adjusted, ranks):
+def record_targets(state, day, raw, adjusted, ranks, exposure=EXPOSURE, selected=None):
     scores, risk = ranks
     candidate = state['books']['candidate']
-    selected = select_weights(scores, candidate['units'], NAME_COUNT, RETAIN_RANK)
+    if selected is None:
+        selected = select_weights(scores, candidate['units'], NAME_COUNT, RETAIN_RANK)
     replacements = len(set(selected.index).difference(candidate['targets']))
     for key, account in state['books'].items():
         if key == 'control':
             target = matched_control(scores.index, account['targets'], replacements, day)
         else:
-            target = targets_for(key, account, scores, risk, selected)
+            target = targets_for(key, account, scores, risk, selected, exposure=exposure)
         account['targets'] = target
         account['pending'].extend(plan(account, day, target, raw, adjusted))
     state['last_signal'] = day

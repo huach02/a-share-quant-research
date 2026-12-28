@@ -86,20 +86,25 @@ def online_quotes(first, last, market, universe, anchors):
 def replay_quotes(sample):
     source, cohort, conversion = SAMPLES[sample]
     adjusted, market = midcap_bars(source, cohort, conversion)
+    retired = conversion['from'] if conversion else None
+    return archived_raw(sample, adjusted, retired), adjusted, market
+
+
+def archived_raw(sample, adjusted, retired=None):
     folder = CACHE / sample
     manifest = json.loads((folder / 'snapshot.json').read_text(encoding='utf-8'))
     raw = {}
     for code in adjusted:
         name = f'{symbol(code)}_raw.csv'
         if name not in manifest:
-            if conversion and code == conversion['from']:
+            if code == retired:
                 continue
             raise ValueError(f'Missing archive entry for {name}')
         path = folder / name
         if sha256(path.read_bytes()).hexdigest() != manifest[name]:
             raise ValueError(f'Invalid raw daily checksum for {name}')
-        raw[code] = read_quotes(path).reindex(market.index)
-    return raw, adjusted, market
+        raw[code] = read_quotes(path).reindex(adjusted[code].index)
+    return raw
 
 
 def session_quotes(series, day):
