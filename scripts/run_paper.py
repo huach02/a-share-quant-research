@@ -15,8 +15,8 @@ from download_panel import ROOT
 from paper_data import (CHINA, MEMBERS, SAMPLES, next_session, online_quotes, online_series, planned_session,
                         previous_month_signal, replay_quotes, session_quotes, trading_month_end)
 from paper_signals import OVERLAY_COVERAGE, close_matrix, contract_intensity, market_state, overlay, shock_factors
-from paper_strategy import (CAPITAL, FORWARD_BOOKS, SIGNAL_BOOKS, VOLUME_FACTOR, advance, date_ranks, factor_inputs,
-                            factor_ranks, initial_state, new_account, targets_for)
+from paper_strategy import (CAPITAL, EXECUTION_BOOKS, FORWARD_BOOKS, SIGNAL_BOOKS, VOLUME_FACTOR, advance, date_ranks,
+                            factor_inputs, factor_ranks, initial_state, new_account, targets_for)
 
 
 OUTPUT = ROOT / 'reports/local/paper'
@@ -132,11 +132,11 @@ def adapt_forward_state():
     with closing(database()) as db:
         db.execute('BEGIN IMMEDIATE')
         state = load(db)
-        if not state or all(key in state['books'] for key in SIGNAL_BOOKS):
+        if not state or all(key in state['books'] for key in FORWARD_BOOKS):
             return state
-        for key in SIGNAL_BOOKS:
+        for key in FORWARD_BOOKS:
             if key not in state['books']:
-                state['books'][key] = new_account()
+                state['books'][key] = new_account(key if key in EXECUTION_BOOKS else None)
                 if state['history']:
                     state['history'][-1]['books'][key] = {'nav': CAPITAL, 'cash': CAPITAL, 'positions': 0,
                                                          'stale': 0, 'turnover': 0.}
@@ -278,8 +278,9 @@ def next_dates(now):
 
 
 def serve(port):
-    adapt_forward_state()
-    status = {'message': '等待首次收盘行情同步', 'updated_at': None}
+    existing = adapt_forward_state()
+    message = f"账本已更新至 {existing['last']}，等待下一次收盘" if existing else '等待首次收盘行情同步'
+    status = {'message': message, 'updated_at': None}
     stop = Event()
 
     def watcher():
@@ -315,8 +316,11 @@ def serve(port):
                 now = datetime.now(CHINA)
                 latest_watch = state.get('market_watch') if state else None
                 _, orders_ready = contract_observation(MEMBERS, now.date())
+                path = OUTPUT / 'execution_upgrade.json'
+                execution = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else None
                 data = {'forward': state, 'replays': replays, 'status': status, 'calendar': next_dates(now),
-                        'labels': FORWARD_BOOKS, 'market': latest_watch or archived_observation(), 'contracts': orders_ready}
+                        'labels': FORWARD_BOOKS, 'market': latest_watch or archived_observation(), 'contracts': orders_ready,
+                        'execution': execution}
                 self.respond(json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), 'application/json; charset=utf-8')
             else:
                 self.send_error(404)

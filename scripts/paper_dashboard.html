@@ -44,9 +44,15 @@
   <nav aria-label="账户模式">
     <button id="forward" aria-pressed="true">前向模拟盘</button>
     <button id="replay" aria-pressed="false">历史回放</button>
+    <button id="execution" aria-pressed="false">执行实验</button>
     <select id="sample" aria-label="历史样本" hidden></select>
+    <select id="slippage" aria-label="模拟滑点" hidden>
+      <option value="10">单边滑点 10 bp</option>
+      <option value="20">单边滑点 20 bp</option>
+    </select>
   </nav>
   <p id="info" class="muted"></p>
+  <div id="book-view">
   <section class="panel" id="market-panel" hidden>
     <div class="section-head"><h2>市场与披露观察</h2><span class="muted" id="market-source"></span></div>
     <div class="market-grid" id="market-values"></div>
@@ -74,17 +80,24 @@
     <p class="note muted">比较打分后下一持有期的收益排序。头尾组收益差未扣交易成本。</p>
     <div id="factors" class="table-wrap"></div>
   </section>
+  </div>
+  <section class="panel" id="execution-panel" hidden>
+    <div class="section-head"><h2>相同股票目标下的执行结果</h2></div>
+    <p class="note muted">买入意向完成率按取整前的目标缺口计算。历史回放与前向成交独立记录。</p>
+    <div id="execution-results" class="table-wrap"></div>
+  </section>
 </main>
 <script>
 const byId = id => document.getElementById(id);
-const colors = {candidate:'#6ae4c1', downside:'#9bb8ff', control:'#f5bd7f', resilience:'#a1da83', repair:'#f793bd', contracts:'#c5a3ff'};
-const sampleNames = {third_2025:'第三组 · 2025', mid_2025:'中盘组 · 2025', mid_2026:'中盘组 · 2026'};
+const colors = {candidate:'#6ae4c1', downside:'#9bb8ff', control:'#f5bd7f', resilience:'#a1da83', repair:'#f793bd', contracts:'#c5a3ff',near_lot:'#f6df82'};
+const sampleNames = {large_2023:'大盘组 · 2023', large_2024:'大盘组 · 2024', third_2025:'第三组 · 2025', mid_2025:'中盘组 · 2025', mid_2026:'中盘组 · 2026'};
 const number = new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 const yuan = value => '¥' + number.format(value);
 const pct = value => (100 * value).toFixed(2) + '%';
 const positive = value => value < 0 ? 'negative' : value > 0 ? 'positive' : '';
 let data;
-let mode = new URLSearchParams(location.search).get('view') === 'replay' ? 'replay' : 'forward';
+const initialMode = new URLSearchParams(location.search).get('view');
+let mode = ['replay','execution'].includes(initialMode) ? initialMode : 'forward';
 
 function node(tag, value, className) {
   const result = document.createElement(tag);
@@ -148,12 +161,24 @@ function draw(history, keys) {
 
 function render() {
   if (!data) return;
+  byId('status').textContent = data.status.message;
+  byId('book-view').hidden = mode === 'execution';
+  byId('execution-panel').hidden = mode !== 'execution';
+  if (mode === 'execution') {
+    const stats = data.execution;
+    const slip = Number(byId('slippage').value);
+    const rows = (stats?.metrics || []).filter(x => x.slippage === slip);
+    byId('info').textContent = '五段历史样本使用相同选股目标、整手约束和价格保护线。';
+    table(byId('execution-results'), ['样本','执行规则','累计净收益','最大回撤','平均现金','买入意向完成率','费用','补成交'],
+      rows.map(x => [sampleNames[x.sample] || x.sample,stats.labels[x.strategy],pct(x.return),pct(x.drawdown),
+        pct(x.cash),pct(x.buy_intent_fill),yuan(x.fees),String(x.successful_retries)]), '等待生成执行回放。');
+    return;
+  }
   const state = mode === 'forward' ? data.forward : data.replays.find(item => item.sample === byId('sample').value);
   const keys = Object.keys(state?.books || {});
   options(byId('portfolio'),Object.fromEntries(keys.map(key => [key,data.labels[key]])));
   const chosen = byId('portfolio').value || keys[0];
   const history = state?.history || [], last = history.at(-1), calendar = data.calendar;
-  byId('status').textContent = data.status.message;
   byId('info').textContent = mode === 'forward'
     ? [last ? '最近入账 ' + last.date : '尚未入账', state?.source, calendar.signal && `下次月末信号 ${calendar.signal} · 卖出 ${calendar.sell} · 买入 ${calendar.buy}`].filter(Boolean).join('　｜　')
     : state ? `历史回放　｜　${state.source}　｜　与前向账本独立` : '历史回放尚未生成';
@@ -195,7 +220,7 @@ function render() {
   draw(history,keys);
   const book = state?.books[chosen], preview = state?.preview || {};
   const target = book && Object.keys(book.targets).length ? book.targets
-    : (chosen === 'candidate' ? preview.target : preview.overlays?.[chosen]) || {};
+    : (['candidate','near_lot'].includes(chosen) ? preview.target : preview.overlays?.[chosen]) || {};
   byId('holding-note').textContent = Object.keys(book?.targets || {}).length ? `最近月末信号 ${state.last_signal}`
     : Object.keys(target).length ? `${preview.date} 预览，月末重新计算` : '等待月末生成目标仓位';
   const positions = [...new Set([...Object.keys(book?.units || {}),...Object.keys(target)])];
@@ -213,8 +238,10 @@ function render() {
 
 function selectMode(value) {
   mode = value;
-  ['forward','replay'].forEach(key => byId(key).setAttribute('aria-pressed',key === mode));
-  byId('sample').hidden = mode === 'forward'; render();
+  ['forward','replay','execution'].forEach(key => byId(key).setAttribute('aria-pressed',key === mode));
+  byId('sample').hidden = mode !== 'replay';
+  byId('slippage').hidden = mode !== 'execution';
+  render();
 }
 async function refresh() {
   try {
@@ -225,8 +252,8 @@ async function refresh() {
     selectMode(mode);
   } catch (error) { byId('status').textContent = '暂时无法读取本地账本。' + error.message; }
 }
-byId('forward').onclick = () => selectMode('forward'); byId('replay').onclick = () => selectMode('replay');
-byId('portfolio').onchange = byId('sample').onchange = render;
+['forward','replay','execution'].forEach(key => byId(key).onclick = () => selectMode(key));
+byId('portfolio').onchange = byId('sample').onchange = byId('slippage').onchange = render;
 window.addEventListener('resize',render); refresh(); window.setInterval(refresh,30000);
 </script>
 </body>

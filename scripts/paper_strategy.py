@@ -1,4 +1,5 @@
 """Monthly signals and a long-only virtual exchange. No broker interface."""
+from dataclasses import replace
 from hashlib import sha256
 from math import floor, isfinite
 
@@ -18,17 +19,19 @@ VOLUME_FACTOR = 'volume_pressure'
 CORE_FACTORS = ['momentum_12_1', 'momentum_6_1', 'reversal_1m', 'low_idio_vol']
 BOOKS = {'candidate': '等权量价', 'downside': '下行波动配权', 'control': '换股数匹配对照'}
 SIGNAL_BOOKS = {'resilience': '下跌日抗压', 'repair': '急跌后修复', 'contracts': '订单兑现'}
-FORWARD_BOOKS = {**BOOKS, **SIGNAL_BOOKS}
+EXECUTION_BOOKS = {'near_lot': '整手补仓对照'}
+FORWARD_BOOKS = {**BOOKS, **SIGNAL_BOOKS, **EXECUTION_BOOKS}
 FEES = TradingCosts(2.5, 5, 10)
+RETRYABLE = {'缺少当日可交易行情', '开盘越过价格保护线'}
 
 
-def new_account():
-    return {'cash': CAPITAL, 'units': {}, 'marks': {}, 'pending': [], 'targets': {}}
+def new_account(execution=None):
+    return {'cash': CAPITAL, 'units': {}, 'marks': {}, 'pending': [], 'targets': {}, 'execution': execution}
 
 
 def initial_state(day, mode):
     names = FORWARD_BOOKS if mode == 'forward' else BOOKS
-    books = {key: new_account() for key in names}
+    books = {key: new_account(key if key in EXECUTION_BOOKS else None) for key in names}
     return {'mode': mode, 'start': day, 'last': None, 'books': books, 'history': [], 'orders': [],
             'last_signal': None, 'preview': {}, 'skipped': []}
 
@@ -82,21 +85,31 @@ def matched_control(eligible, previous, replacements, day):
     return {code: EXPOSURE / NAME_COUNT for code in retained + entrants}
 
 
-def plan(account, day, target, raw, adjusted):
+def plan(account, day, target, raw, adjusted, audit=None):
     nav = account['cash'] + sum(units * account['marks'][code] for code, units in account['units'].items())
     orders = []
     for code in sorted(account['units'].keys() | target.keys()):
+        wanted = nav * target.get(code, 0.)
+        units = account['units'].get(code, 0.)
         if code not in raw or code not in adjusted:
+            difference = wanted - units * account['marks'].get(code, 0.)
+            if audit is not None and difference > 0:
+                audit.append({'signal': day, 'code': code, 'wanted': difference, 'queued': 0., 'reason': '缺少信号日行情'})
             continue
         raw_close, adj_close = raw[code][1], adjusted[code][1]
-        units = account['units'].get(code, 0.)
         holding = units * adj_close
-        difference = nav * target.get(code, 0.) - holding
-        if abs(difference) < .005 * nav and not (units and code not in target):
-            continue
+        difference = wanted - holding
         side = 'buy' if difference > 0 else 'sell'
-        shares = floor((abs(difference) / raw_close + 1e-8) / 100) * 100
         close_all = side == 'sell' and code not in target
+        material = abs(difference) >= .005 * nav or (units and close_all)
+        shares = floor((abs(difference) / raw_close + 1e-8) / 100) * 100 if material else 0
+        if material and side == 'buy' and account.get('execution') == 'near_lot':
+            extra = (shares + 100) * raw_close - difference
+            if extra <= .005 * nav and abs(extra) < difference - shares * raw_close:
+                shares += 100
+        if side == 'buy' and audit is not None:
+            status = '已排队' if shares else '不足一手' if material else '低于最小调仓额'
+            audit.append({'signal': day, 'code': code, 'wanted': difference, 'queued': shares * raw_close, 'reason': status})
         if shares or close_all:
             orders.append({'signal': day, 'code': code, 'side': side, 'shares': shares, 'all': close_all,
                            'wait': 1 if side == 'sell' else 2, 'ref': raw_close})
@@ -115,9 +128,11 @@ def fill(account, order, day, raw, adjusted):
     per_share = raw_open / adj_open
     selling = side == 'sell'
     session = pd.Timestamp(day)
+    slip = account.get('slippage_bps', FEES.slippage_bps)
+    costs = FEES if slip == FEES.slippage_bps else replace(FEES, slippage_bps=slip)
 
     def fees(quantity):
-        return float(FEES.fees(quantity * raw_open, session, selling=selling))
+        return float(costs.fees(quantity * raw_open, session, selling=selling))
     if selling:
         shares = units / per_share if order['all'] else min(order['shares'], floor(units / per_share / 100 + 1e-8) * 100)
     else:
@@ -154,6 +169,10 @@ def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selecte
             else:
                 result = fill(account, order, day, raw, adjusted)
                 traded += result['notional']
+                if (account.get('execution') == 'retry_buy' and order['side'] == 'buy' and
+                        not order.get('retried') and result['status'] in RETRYABLE):
+                    pending.append({**order, 'wait': 1, 'retried': True})
+                    result['retry_scheduled'] = True
                 state['orders'].append({'book': key, **result})
         account['pending'] = pending
         stale = 0
@@ -190,5 +209,7 @@ def record_targets(state, day, raw, adjusted, ranks, exposure=EXPOSURE, selected
         else:
             target = targets_for(key, account, scores, risk, selected, exposure=exposure)
         account['targets'] = target
-        account['pending'].extend(plan(account, day, target, raw, adjusted))
+        audit = []
+        account['pending'].extend(plan(account, day, target, raw, adjusted, audit))
+        state.setdefault('intents', []).extend({'book': key, **entry} for entry in audit)
     state['last_signal'] = day
