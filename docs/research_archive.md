@@ -2,7 +2,7 @@
 
 用历史披露锁定 50 只 A 股，同池比较因子打分、岭回归、浅层梯度提升树和等权基准。每月按时间向前训练，月底收盘打分、下月首日开盘尝试调仓，并记录成本与成交限制。
 
-详见[研究报告](../reports/research_report.md)和[实验设计](cross_section.md)。旧版双均线脚本保留为时序练习。
+详见[研究报告](../reports/research_report.md)和[实验设计](cross_section.md)。双均线脚本用作单标的时序基线。
 
 ```powershell
 py -3.13 -m venv .venv
@@ -124,9 +124,9 @@ py -3.13 -m venv .venv
 
 ---
 
-## 双均线入门练习
+## 单标的双均线基线
 
-这一节是单标的旧练习，环境与命令独立于上面的横截面研究。旧练习的数据验证记录见 [早期验证记录](verification.md)。
+单标的实验使用独立的参数配置和复现命令。[数据验证记录](verification.md)
 
 ## 1. 建立独立环境（Windows PowerShell）
 

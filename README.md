@@ -1,44 +1,58 @@
-# A 股量化研究｜月频选股与整手模拟
+# A 股量化研究与模拟交易
 
-用公开披露确定历史股票池，用 BaoStock 免费日线实现一套可复现的月频策略。研究从月末评分做到次月首个交易日模拟成交，逐笔计入整手限制、最低佣金、税费和滑点，再与同池等权比较。
+一个用于研究 A 股横截面选股和交易执行的 Python 项目。使用公开披露构建历史股票池，通过日线计算信号，并在计入整手、佣金、税费和滑点后比较策略。项目还提供本地模拟盘，记录多策略的净值、持仓、订单和费用。
 
-## 数据与规则
+## 研究范围
 
-- **股票池**　取南方中证 500 ETF 在 2019 年末披露持仓的第 51–100 名，保留历史样本和适用的换股事件。后复权日线用于计算信号和记账，不复权开盘价用于整手计算。[基金年报](https://www.sse.com.cn/disclosure/fund/announcement/c/2020-03-30/510500_2019_n.pdf#page=149) · [数据说明](docs/data_sources.md)
-- **策略**　用中期趋势、短期反转、低特异波动和量价压力做横截面排序。月末打分，月初目标持仓 10 只，前 15 名内的原持仓优先保留。目标权重结合等权和下行波动倒数。[信号计算](scripts/run_session_factor_check.py) · [回测入口](scripts/run_submission.py)
-- **对照**　用同一股票池的有效标的等权作为参照，比较是否过滤继续入选股票的高费率小卖单，并对单边 5 和 15 基点滑点分别测试。两档滑点是模拟参数。[成本模型](scripts/trading_costs.py)
+| 模块 | 方法与输出 |
+| --- | --- |
+| 月频整手回测 | 中期趋势、一个月反转、低特异波动和量价压力。月末评分，加入持仓保留区间，比较下行波动配权、同池等权和小卖单费用门槛。 |
+| 因子与调仓研究 | 测试下跌日抗压、急跌后修复与财务因子，并比较月频、双周、周频和带换仓门槛的周度检查。 |
+| 成交执行研究 | 比较整手取整、有限补仓和买单重试对成交率、闲置现金和成本的影响。 |
+| 前向模拟 | 独立虚拟账户按交易日收盘更新，账本保存在本机。看板可切换前向记录、历史回放、执行实验和调仓频率。 |
 
-## 2025 年回测
+## 快速开始
 
-初始资金 10 万元。单边滑点 5 个基点时，主策略扣费后收益 **11.81%**，最大回撤 **−11.62%**。同池等权同期收益 **15.15%**，最大回撤 **−9.71%**。小卖单门槛节省约 33 元费用，对最终净收益影响很小。完整表格包含滑点压力情景、现金占比和换手率。[提交版结果](reports/submission.md)
-
-同池等权的换手更低，平均现金占比也更高。七个历史样本的执行复核继续用原月频策略作研究主对照，把省费和提高新仓完成率作为两个独立的执行目标。[执行复盘](docs/execution_validation_brief.md) · [完整实验](reports/execution_validation.md)
-
-## 复现
-
-在仓库根目录运行以下 PowerShell 命令。项目在 Python 3.13 下验证。
+以下命令在 Windows PowerShell 中从仓库根目录运行。项目在 Python 3.13 下验证。
 
 ```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-research.txt -r requirements.txt
-.\.venv\Scripts\python.exe scripts/run_submission.py --download
+.\.venv\Scripts\python.exe scripts/run_monthly_backtest.py --download
+```
+
+首次回测从 BaoStock 下载缺少的行情。缓存齐备后，去掉 `--download` 即可离线运行。收益指标、日净值、逐笔成交、调仓日历和数据指纹写入 `reports/local/monthly_backtest/`。[回测流程与输出](docs/backtest_workflow.md)
+
+启动本地模拟盘。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/run_paper.py serve
+```
+
+服务监听本机 `127.0.0.1:8766`。前向行情使用腾讯证券日线。历史回放、执行和频率页面读取独立生成的本地结果，复现需要各自的行情归档。[模拟盘运行说明](docs/paper_trading.md)
+
+在另一个终端运行测试。
+
+```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
-第一次下载需要连接 BaoStock 行情服务。缓存齐备后可去掉 `--download` 离线运行。若服务暂时超时，待恢复后可使用同一命令继续，程序会复用已经下载完成的单个文件。回测将指标、日净值、成交明细、调仓日期与数据指纹写入 `reports/local/submission/`。
+## 已复现的结果
 
-BaoStock 的 Python SDK 以 BSD 许可发布，历史行情可以免费查询。仓库提交代码、历史股票池配置和汇总报告。原始行情、逐日净值和逐笔成交明细留在本地。[BaoStock API](https://baostock.com/mainContent?file=pythonAPI.md) · [SDK 许可](https://pypi.org/project/baostock/0.9.4/)
+- **月频整手回测。** 在固定历史股票池的 2025 年回测中，单边滑点 5 个基点时，量价选股与下行波动配权的净收益为 11.81%，同池等权为 15.15%。两组平均现金占比分别为 6.27% 和 32.46%。[月频回测报告](reports/monthly_backtest.md)
+- **整手补仓。** 在五段回放、单边滑点 10 个基点的情景下，有限补一手将买入意向完成率的差值中位数提高 7.23 个百分点，最大回撤加深 0.57 个百分点。[执行复盘](docs/paper_execution_upgrade.md)
+- **调仓频率。** 2026 年，中盘样本周频净收益高于月频，大盘样本月频净收益高于周频。前向模拟保留了月频基准和带门槛的周度检查账户。[频率研究](docs/paper_rebalance_frequency.md)
 
-## 代码导读
+历史实验使用固定股票池和简化成交代理。回放结果与前向模拟盘的账本分别记录。[数据来源与口径](docs/data_sources.md) · [因子研究](docs/2027_market_research.md)
 
-[带教演示与复现实验](docs/submission_walkthrough.md)从一组可核对的调仓日期和成交讲起。[早期实验归档](docs/research_archive.md)收录机器学习、财务因子、频率和盘中执行等扩展实验的运行命令。
+## 仓库结构
 
-## 模拟盘研究分支
+| 目录 | 内容 |
+| --- | --- |
+| `scripts/` | 行情采集、因子与组合计算、回测、虚拟成交和看板 |
+| `configs/` | 固定股票池、研究参数和披露数据格式 |
+| `docs/` | 研究方法、数据口径和运行说明 |
+| `reports/` | 回测汇总报告与研究图表 |
+| `tests/` | 信号时点、成本、组合约束、执行与账本测试 |
 
-新版在三个独立的虚拟账户中比较同目标股票的等权与下行波动配权，并加入换股数匹配的对照。前向账本订阅收盘日线，历史回放单独展示。[模拟盘说明与结果](docs/paper_trading.md)
-
-[2027 年前向研究](docs/2027_market_research.md)记录年末市场判断、因子定义与同口径压力回放。前向模拟盘并行记录下跌日抗压和急跌后修复组合，订单兑现组合在可核验披露满足要求后启动。
-
-[执行复盘](docs/paper_execution_upgrade.md)比较整手补仓和一次买单重试，并保存前向执行对照的运行方法。
-
-[调仓频率研究](docs/paper_rebalance_frequency.md)比较月频、两种双周起始相位、周频和有换仓门槛的周度检查。
+原始行情和前向账本保存在本机。机器学习、基础信号和盘中执行等早期实验的命令见[研究归档](docs/research_archive.md)。

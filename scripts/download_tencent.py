@@ -43,7 +43,7 @@ def main():
     cfg = json.loads(args.config.read_text(encoding="utf-8"))
     symbol = cfg["symbol"].replace(".", "")
     if not (symbol.startswith("sh") or symbol.startswith("sz")):
-        raise ValueError("本备用模板只验证过沪深代码。")
+        raise ValueError("当前日线客户端支持沪深证券代码。")
     start, end = date.fromisoformat(cfg["start_date"]), date.fromisoformat(cfg["end_date"])
     if start > end:
         raise ValueError("开始日期不能晚于结束日期。")
