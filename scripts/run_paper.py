@@ -23,6 +23,9 @@ from paper_strategy import (CAPITAL, EXECUTION_BOOKS, FORWARD_BOOKS, SIGNAL_BOOK
 
 OUTPUT = ROOT / 'reports/local/paper'
 PAGE = ROOT / 'scripts/paper_dashboard.html'
+STUDY_SNAPSHOT = ROOT / 'reports/paper_study_snapshot.json'
+STUDIES = {'execution': 'execution_upgrade.json', 'frequency': 'frequency_study.json',
+           'construction': 'construction_study.json', 'strategy_review': 'strategy_review.json'}
 LOG = logging.getLogger('paper')
 
 
@@ -306,9 +309,33 @@ def next_dates(now, mode='monthly', *, start_after=None):
     return {'signal': str(day), 'sell': str(sale), 'buy': str(purchase)}
 
 
-def serve(port):
-    existing = adapt_forward_state()
+def study_snapshot():
+    return json.loads(STUDY_SNAPSHOT.read_text(encoding='utf-8')) if STUDY_SNAPSHOT.is_file() else {}
+
+
+def local_studies(fallback):
+    result = dict(fallback)
+    for key, filename in STUDIES.items():
+        source = OUTPUT / filename
+        if source.is_file():
+            result[key] = json.loads(source.read_text(encoding='utf-8'))
+    return result
+
+
+def export_studies():
+    payload = local_studies({})
+    if payload.keys() != STUDIES.keys():
+        raise ValueError('Run all four paper studies before exporting the summary')
+    STUDY_SNAPSHOT.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + '\n', encoding='utf-8')
+    print(STUDY_SNAPSHOT.relative_to(ROOT))
+
+
+def serve(port, *, archive_only=False):
+    bundled = study_snapshot()
+    existing = None if archive_only else adapt_forward_state()
     message = f"账本已更新至 {existing['last']}，等待下一次收盘" if existing else '等待首次收盘行情同步'
+    if archive_only:
+        message = '离线历史研究 · 随版本发布的汇总'
     status = {'message': message, 'updated_at': None}
     stop = Event()
 
@@ -333,6 +360,10 @@ def serve(port):
             if path == '/':
                 self.respond(PAGE.read_bytes(), 'text/html; charset=utf-8')
             elif path == '/api/state':
+                if archive_only:
+                    data = {**bundled, 'archive_only': True, 'replays': [], 'status': status}
+                    self.send_state(data)
+                    return
                 with closing(database()) as db:
                     state = load(db)
                 if state:
@@ -345,28 +376,22 @@ def serve(port):
                 now = datetime.now(CHINA)
                 latest_watch = state.get('market_watch') if state else None
                 _, orders_ready = contract_observation(MEMBERS, now.date())
-                path = OUTPUT / 'execution_upgrade.json'
-                execution = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else None
-                study = OUTPUT / 'frequency_study.json'
-                frequency = json.loads(study.read_text(encoding='utf-8')) if study.is_file() else None
-                study = OUTPUT / 'construction_study.json'
-                construction = json.loads(study.read_text(encoding='utf-8')) if study.is_file() else None
-                study = OUTPUT / 'strategy_review.json'
-                strategy_review = json.loads(study.read_text(encoding='utf-8')) if study.is_file() else None
                 cadence = {}
                 for key, mode in FORWARD_FREQUENCY.items():
                     book = state['books'].get(key, {}) if state else {}
                     last = book.get('last_signal')
                     cadence[key] = {'mode': FREQUENCY_LABELS[mode], 'last_signal': last,
                                     'next': next_dates(now, mode if last else 'monthly', start_after=state['last'] if state else None)}
-                data = {'forward': state, 'replays': replays, 'status': status, 'calendar': next_dates(now),
+                data = {**local_studies(bundled), 'forward': state, 'replays': replays, 'status': status, 'calendar': next_dates(now),
                         'labels': FORWARD_BOOKS, 'market': latest_watch or archived_observation(), 'contracts': orders_ready,
-                        'execution': execution, 'frequency': frequency, 'construction': construction, 'cadence': cadence,
-                        'strategy_review': strategy_review,
+                        'cadence': cadence,
                         'forward_attribution': forward_attribution(state['history']) if state else {}}
-                self.respond(json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), 'application/json; charset=utf-8')
+                self.send_state(data)
             else:
                 self.send_error(404)
+
+        def send_state(self, data):
+            self.respond(json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), 'application/json; charset=utf-8')
 
         def respond(self, data, kind):
             self.send_response(200)
@@ -380,7 +405,8 @@ def serve(port):
             pass
 
     with ThreadingHTTPServer(('127.0.0.1', port), Handler) as server:
-        Thread(target=watcher, name='paper-watch', daemon=True).start()
+        if not archive_only:
+            Thread(target=watcher, name='paper-watch', daemon=True).start()
         print(f'Paper trading dashboard: http://127.0.0.1:{port}', flush=True)
         try:
             server.serve_forever()
@@ -390,16 +416,21 @@ def serve(port):
 
 def main():
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['replay', 'sync', 'serve'])
+    parser.add_argument('command', choices=['replay', 'sync', 'serve', 'export-studies'])
     parser.add_argument('--port', type=int, default=8766)
+    parser.add_argument('--archive-only', action='store_true', help='Serve bundled studies without opening the forward book')
     args = parser.parse_args()
+    if args.archive_only and args.command != 'serve':
+        parser.error('--archive-only is available only with serve')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     if args.command == 'replay':
         replay_all()
     elif args.command == 'sync':
         print(forward(datetime.now(CHINA), prepare_preview=True))
+    elif args.command == 'export-studies':
+        export_studies()
     else:
-        serve(args.port)
+        serve(args.port, archive_only=args.archive_only)
 
 
 if __name__ == '__main__':

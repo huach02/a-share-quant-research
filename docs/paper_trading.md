@@ -48,6 +48,8 @@
 .\.venv\Scripts\python.exe scripts/run_paper.py serve
 ```
 
+首次查看项目可使用 `serve --archive-only`。该模式只读取随版本提交的 [历史汇总](../reports/paper_study_snapshot.json)，提供成交、调仓频率、组合构建与策略复核页面。使用本地归档复跑四项研究后，可运行 `scripts/run_paper.py export-studies` 重新生成版本汇总。
+
 - [本机看板](http://127.0.0.1:8766/)包括前向账户和历史回放。服务在本机运行时，每个交易日北京时间 18:00 后对账；浏览器关闭后后台进程仍可运行。电脑关机或服务停止时，需恢复进程。错过月末信号会记录为跳过。已经冻结的订单可用后续到达的交易日行情完成延迟对账。
 - 前向行情来自腾讯证券日线。调仓检查使用完整股票池计算信号，日常行情用于持仓估值、订单对账和市场宽度观察。账本存于本地 `reports/local/paper/forward.sqlite`。同步失败时保留原账本并重试，页面显示最近入账日期。[腾讯日线接口说明](https://akshare.akfamily.xyz/data/stock/stock.html#id26)
 - 对账前将上次入账至本次收盘的指数日期逐一与交易所日历核对。遇到缺日、额外日期或顺序错误时，本次更新暂缓，待撮合订单保留原倒计时。收到完整数据后，按各自的历史交易日处理已经冻结的订单。[上交所休市安排](https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20261224_10842072.shtml)

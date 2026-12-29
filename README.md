@@ -1,53 +1,50 @@
 # A 股量化研究与模拟交易
 
-一个用于研究 A 股横截面选股和交易执行的 Python 项目。使用公开披露构建历史股票池，通过日线计算信号，并在计入整手、佣金、税费和滑点后比较策略。项目还提供本地模拟盘，记录多策略的净值、持仓、订单和费用。
+使用免费可获取的 A 股历史日线研究横截面量价选股。项目从 ETF 历史持仓披露构建固定股票池，将月末信号、整手成交、费用和收盘记账连成一套可复查的流程。仓库提供可离线执行的回测演示，以及随版本发布的真实历史实验汇总。
 
-## 研究范围
+## 策略
 
-| 模块 | 方法与输出 |
-| --- | --- |
-| 月频整手回测 | 中期趋势、一个月反转、低特异波动和量价压力。月末评分，加入持仓保留区间，比较下行波动配权、同池等权和小卖单费用门槛。 |
-| 因子与调仓研究 | 测试下跌日抗压、急跌后修复与财务因子，并比较月频、双周、周频和带换仓门槛的周度检查。 |
-| 成交执行研究 | 比较整手取整、有限补仓和买单重试对成交率、闲置现金和成本的影响。 |
-| 组合构建 | 在同一套量价评分下，检验下行协方差配权和整手可成交性筛选，估算现金仓位对收益差的影响。 |
-| 策略复核 | 跨股票池比较 32 组换股数匹配的随机对照，测试随历史排序表现调权和完整卖出重试。 |
-| 前向模拟 | 独立虚拟账户按交易日收盘更新，账本保存在本机。看板汇总前向记录、历史回放和对照实验。 |
+前向研究基准为**月频等权量价组合**。月末使用中期趋势、一个月反转、低特异波动和量价压力评分，当月与上月评分按 2∶1 平滑。以 10 万元虚拟资金起步，目标持有 10 只股票，股票目标仓位 95%。原持仓仍在前 15 名时优先保留。收盘冻结股数，随后分两个交易日模拟卖出和买入，按整手、价格保护线和可用现金检查，扣除模拟佣金、税费与滑点。[前向规则与账本](docs/paper_trading.md)
+
+## 历史结果
+
+以相同股票池、月度目标换股数和撮合规则构建每段 32 组随机对照。下表是 2026 年截至 12 月 25 日、10 基点单边滑点的扣费结果。
+
+| 样本 | 等权量价 | 随机对照中位数 | 等权量价最大回撤 |
+| --- | ---: | ---: | ---: |
+| 大盘组 | +10.47% | −2.66% | −5.16% |
+| 中盘组 | −20.61% | −10.53% | −24.89% |
+
+扣除按宽基指数估算的现金暴露项后，与随机组合配对的日收益差累计中位数仍呈现大盘领先、中盘落后。提高调仓频率、提高整手资金利用率和动态调整因子权重均未在两个股票池中同时取得稳定改善。前向盘保留月频基准，候选按各自已验证的范围用于对照。固定历史股票池和日线开盘成交代理限制了结论的适用范围，后续有效性依靠独立前向样本检验。[选股复核](docs/paper_strategy_review.md) · [频率对照](docs/paper_rebalance_frequency.md) · [组合构建](docs/paper_portfolio_construction.md) · [成交实验](docs/paper_execution_upgrade.md)
 
 ## 快速开始
 
-以下命令在 Windows PowerShell 中从仓库根目录运行。项目在 Python 3.13 下验证。
+在仓库根目录使用 Python 3.13。以下命令适用于 Windows PowerShell。macOS 或 Linux 可用 `python3.13 -m venv .venv` 建环境，并将命令中的解释器路径替换为 `.venv/bin/python`。
 
 ```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-research.txt -r requirements.txt
+.\.venv\Scripts\python.exe -m unittest discover -s tests
+.\.venv\Scripts\python.exe scripts/run_monthly_backtest.py --demo
+```
+
+**离线演示**用固定种子生成合成行情，通过正式回测入口生成 12 次月度调仓的指标、净值、成交、日历和报告。查看 `reports/local/monthly_demo/report.md`。演示收益仅用于验证程序。
+
+**查看随版本发布的真实历史研究**可启动只读看板。打开 [本机研究看板](http://127.0.0.1:8766/?view=review)，用页面下拉菜单切换样本和成本。该模式读取版本内的汇总 JSON。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/run_paper.py serve --archive-only
+```
+
+**复跑历史日线回测**时，使用 BaoStock 获取固定历史池的日线。命令补齐缺少的缓存，之后可去掉 `--download` 离线重跑。此次 2025 年实验在次月首个交易日按开盘代理交易，供比较整手配权与小卖单过滤。
+
+```powershell
 .\.venv\Scripts\python.exe scripts/run_monthly_backtest.py --download
 ```
 
-首次回测从 BaoStock 下载缺少的行情。缓存齐备后，去掉 `--download` 即可离线运行。收益指标、日净值、逐笔成交、调仓日历和数据指纹写入 `reports/local/monthly_backtest/`。[回测流程与输出](docs/backtest_workflow.md)
+结果写入 `reports/local/monthly_backtest/`，含两个输入快照清单的哈希。价格归档可能随供应方修订，随版本报告记录了本次研究使用的快照。更多历史实验需要各自的行情归档。[2025 年回测报告](reports/monthly_backtest.md) · [数据来源](docs/data_sources.md) · [实验归档](docs/research_archive.md)
 
-启动本地模拟盘。
-
-```powershell
-.\.venv\Scripts\python.exe scripts/run_paper.py serve
-```
-
-服务监听本机 `127.0.0.1:8766`。前向行情使用腾讯证券日线。历史回放和对照实验读取独立生成的本地结果，复现需要各自的行情归档。[模拟盘运行说明](docs/paper_trading.md)
-
-在另一个终端运行测试。
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests
-```
-
-## 已复现的结果
-
-- **月频整手回测。** 在固定历史股票池的 2025 年回测中，单边滑点 5 个基点时，量价选股与下行波动配权的净收益为 11.81%，同池等权为 15.15%。两组平均现金占比分别为 6.27% 和 32.46%。[月频回测报告](reports/monthly_backtest.md)
-- **整手补仓。** 在五段回放、单边滑点 10 个基点的情景下，有限补一手将买入意向完成率的差值中位数提高 7.23 个百分点，最大回撤加深 0.57 个百分点。[执行复盘](docs/paper_execution_upgrade.md)
-- **调仓频率。** 2026 年，中盘样本周频净收益高于月频，大盘样本月频净收益高于周频。前向模拟保留了月频基准和带门槛的周度检查账户。[频率研究](docs/paper_rebalance_frequency.md)
-- **组合构建。** 整手可成交性筛选降低了六段回放的平均现金占比，在 2026 年大盘组提高净收益，在中盘组加深亏损。前向看板增加现金暴露估算。[组合构建回放](docs/paper_portfolio_construction.md)
-- **策略复核。** 2026 年大盘组量价策略高于 31 个同池随机对照，中盘组仅高于 1 个。因子调权和卖出重试均未通过跨池复核。前向账本增加逐日损益对账和交易日完整性检查。[选股、调权和执行复核](docs/paper_strategy_review.md)
-
-历史实验使用固定股票池和简化成交代理。回放结果与前向模拟盘的账本分别记录。[数据来源与口径](docs/data_sources.md) · [因子研究](docs/2027_market_research.md)
+**开启前向模拟**使用 `scripts/run_paper.py serve`。服务绑定本机地址，按交易日收盘后更新腾讯日线和虚拟账本。历史汇总与本机账本独立保存。[模拟盘运行说明](docs/paper_trading.md)
 
 ## 仓库结构
 
@@ -56,7 +53,7 @@ py -3.13 -m venv .venv
 | `scripts/` | 行情采集、因子与组合计算、回测、虚拟成交和看板 |
 | `configs/` | 固定股票池、研究参数和披露数据格式 |
 | `docs/` | 研究方法、数据口径和运行说明 |
-| `reports/` | 回测汇总报告与研究图表 |
+| `reports/` | 回测汇总报告、研究图表和可离线查看的历史实验快照 |
 | `tests/` | 信号时点、成本、组合约束、执行与账本测试 |
 
-原始行情和前向账本保存在本机。机器学习、基础信号和盘中执行等早期实验的命令见[研究归档](docs/research_archive.md)。
+原始行情和前向账本保存在本机。提交版本可在 GitHub 的 [Releases](https://github.com/huach02/a-share-quant-research/releases) 查看。[验证范围](docs/verification.md)

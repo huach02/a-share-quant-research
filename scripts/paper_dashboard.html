@@ -39,7 +39,7 @@
 <body>
 <main>
   <header>
-    <div><h1>A 股模拟交易台</h1><p class="muted">策略研究 · 虚拟账户 · 收盘后对账</p></div>
+    <div><h1 id="page-title">A 股模拟交易台</h1><p id="page-subtitle" class="muted">策略研究 · 虚拟账户 · 收盘后对账</p></div>
     <p id="status" class="status" role="status">读取本地账本</p>
   </header>
   <nav aria-label="账户模式">
@@ -224,9 +224,10 @@ function render() {
     byId('control-note').textContent = study
       ? `每段 ${study.controls_per_case} 组固定随机序列，尽量匹配月度目标换股数，并使用相同的整手、费用和撮合规则。`
       : '';
-    table(byId('selection-results'), ['样本','量价净收益','随机净收益中位','随机中间 80%','量价分位','平均现金（量价 / 随机中位）'],
+    table(byId('selection-results'), ['样本','量价净收益','随机净收益中位','随机中间 80%','量价分位','扣除估算现金项后的日差累计中位（百分点）'],
       rows.map(row => [sampleNames[row.sample],pct(row.base.net),pct(row.control_center),
-        `${pct(row.control_low)} 至 ${pct(row.control_high)}`,pct(row.control_rank),`${pct(row.base.cash)} / ${pct(row.control_cash)}`]),
+        `${pct(row.control_low)} 至 ${pct(row.control_high)}`,pct(row.control_rank),
+        row.control_residual === undefined ? '—' : pp(row.control_residual)]),
       '暂无选股对照结果。');
     byId('adaptive-note').textContent = study?.decision.adaptive?.passed
       ? '达到预设历史门槛，仍待独立前向验证。'
@@ -360,6 +361,7 @@ function render() {
 }
 
 function selectMode(value) {
+  if (data?.archive_only && !researchViews.includes(value)) value = 'review';
   mode = value;
   views.forEach(key => byId(key).setAttribute('aria-pressed',key === mode));
   byId('sample').hidden = mode !== 'replay';
@@ -372,6 +374,11 @@ async function refresh() {
     const response = await fetch('/api/state',{cache:'no-store'});
     if (!response.ok) throw new Error('HTTP ' + response.status);
     data = await response.json();
+    byId('forward').hidden = byId('replay').hidden = Boolean(data.archive_only);
+    if (data.archive_only) {
+      byId('page-title').textContent = 'A 股策略研究回放';
+      byId('page-subtitle').textContent = '选股、组合构建与交易执行对照';
+    }
     options(byId('sample'),Object.fromEntries(data.replays.map(item => [item.sample,sampleNames[item.sample]])));
     selectMode(mode);
   } catch (error) { byId('status').textContent = '暂时无法读取本地账本。' + error.message; }

@@ -7,6 +7,7 @@ import pandas as pd
 
 from download_panel import ROOT
 from paper_adaptive import adaptive_schedule
+from paper_construction import cash_exposure_proxy
 from paper_data import previous_month_signal, session_quotes
 from paper_strategy import (CAPITAL, advance, date_ranks, factor_inputs, initial_state,
                             matched_control, new_account, queue_targets, targets_for)
@@ -27,11 +28,19 @@ def summarize(state, name):
             **pnl}
 
 
+def exposure_path(state, name):
+    daily = [row['books'][name] for row in state['history']]
+    nav = np.array([CAPITAL, *(row['nav'] for row in daily)])
+    cash = np.array([CAPITAL, *(row['cash'] for row in daily)])
+    return nav[1:] / nav[:-1] - 1, cash[:-1] / nav[:-1]
+
+
 def replay(sample):
     raw, adjusted, market = sample_data(sample)
     inputs = factor_inputs(adjusted, market)
     adaptive_scores, weights = adaptive_schedule(adjusted, market.index, inputs)
     dates = market.index[market.index.year == int(sample[-4:])]
+    index_returns = market.pct_change(fill_method=None).reindex(dates).fillna(0.).to_numpy()
     states = {}
     for slip in SLIPPAGES:
         state = initial_state(str(dates[0].date()), 'strategy_review')
@@ -71,7 +80,14 @@ def replay(sample):
     for slip, state in states.items():
         base, retry = (summarize(state, key) for key in ('candidate', 'retry_exit'))
         adaptive = summarize(state, 'adaptive')
-        controls = [{'sample': sample, 'slippage': slip, 'seed': seed, **summarize(state, seed)} for seed in SEEDS]
+        base_return, base_cash = exposure_path(state, 'candidate')
+        controls = []
+        for seed in SEEDS:
+            return_path, cash_path = exposure_path(state, seed)
+            gap = float(np.sum(base_return - return_path))
+            cash_effect = float(np.sum(cash_exposure_proxy(cash_path, base_cash, index_returns)))
+            controls.append({'sample': sample, 'slippage': slip, 'seed': seed, **summarize(state, seed),
+                             'base_daily_gap': gap, 'base_cash_effect': cash_effect, 'base_residual': gap - cash_effect})
         individual.extend(controls)
         profits = np.array([control['net'] for control in controls])
         low, center, high = np.quantile(profits, [.10, .50, .90])
@@ -85,6 +101,9 @@ def replay(sample):
                                    .5 * np.count_nonzero(profits == base['net'])) / len(profits)),
             'control_cash': median(control['cash'] for control in controls),
             'control_turnover': median(control['turnover'] for control in controls),
+            'control_gap': median(control['base_daily_gap'] for control in controls),
+            'control_cash_proxy': median(control['base_cash_effect'] for control in controls),
+            'control_residual': median(control['base_residual'] for control in controls),
             'forced_replacements': forced[slip],
         })
     used_weights = [{'sample': sample, **weights[day]} for day in used_signals if day in weights]
