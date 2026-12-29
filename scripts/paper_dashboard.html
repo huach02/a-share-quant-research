@@ -46,12 +46,13 @@
     <button id="replay" aria-pressed="false">历史回放</button>
     <button id="execution" aria-pressed="false">执行实验</button>
     <button id="frequency" aria-pressed="false">调仓频率</button>
+    <button id="construction" aria-pressed="false">组合构建</button>
     <select id="sample" aria-label="历史样本" hidden></select>
     <select id="slippage" aria-label="模拟滑点" hidden>
       <option value="10">单边滑点 10 bp</option>
       <option value="20">单边滑点 20 bp</option>
     </select>
-    <select id="phase" aria-label="频率样本阶段" hidden>
+    <select id="phase" aria-label="研究样本阶段" hidden>
       <option value="review">2026 年复核</option>
       <option value="selection">2023–2025 年开发</option>
     </select>
@@ -85,6 +86,11 @@
     <p class="note muted">比较打分后下一持有期的收益排序。头尾组收益差未扣交易成本。</p>
     <div id="factors" class="table-wrap"></div>
   </section>
+  <section class="panel" id="attribution-panel" hidden>
+    <div class="section-head"><h2>相对等权量价的收益归因</h2></div>
+    <p class="note muted">日收益差按日加总，单位为百分点。现金暴露项使用前一日现金占比之差与当日中证 500 涨跌估算。</p>
+    <div id="attribution-results" class="table-wrap"></div>
+  </section>
   </div>
   <section class="panel" id="execution-panel" hidden>
     <div class="section-head"><h2>相同股票目标下的执行结果</h2></div>
@@ -96,6 +102,11 @@
     <p class="note muted">各组沿用相同股票池、因子、资金及成交约束。双周 A 与 B 只错开起始周。</p>
     <div id="frequency-results" class="table-wrap"></div>
   </section>
+  <section class="panel" id="construction-panel" hidden>
+    <div class="section-head"><h2>组合构建对照</h2></div>
+    <p class="note muted">统一因子、目标仓位和成交规则。现金暴露项为相对等权量价的日收益差估计，按日加总，单位为百分点。</p>
+    <div id="construction-results" class="table-wrap"></div>
+  </section>
 </main>
 <script>
 const byId = id => document.getElementById(id);
@@ -104,10 +115,11 @@ const sampleNames = {large_2023:'大盘组 · 2023', large_2024:'大盘组 · 20
 const number = new Intl.NumberFormat('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 const yuan = value => '¥' + number.format(value);
 const pct = value => (100 * value).toFixed(2) + '%';
+const pp = value => (100 * value).toFixed(2);
 const positive = value => value < 0 ? 'negative' : value > 0 ? 'positive' : '';
 let data;
 const initialMode = new URLSearchParams(location.search).get('view');
-let mode = ['replay','execution','frequency'].includes(initialMode) ? initialMode : 'forward';
+let mode = ['replay','execution','frequency','construction'].includes(initialMode) ? initialMode : 'forward';
 
 function node(tag, value, className) {
   const result = document.createElement(tag);
@@ -172,9 +184,27 @@ function draw(history, keys) {
 function render() {
   if (!data) return;
   byId('status').textContent = data.status.message;
-  byId('book-view').hidden = ['execution','frequency'].includes(mode);
+  byId('book-view').hidden = ['execution','frequency','construction'].includes(mode);
   byId('execution-panel').hidden = mode !== 'execution';
   byId('frequency-panel').hidden = mode !== 'frequency';
+  byId('construction-panel').hidden = mode !== 'construction';
+  if (mode === 'construction') {
+    const study = data.construction;
+    const slip = Number(byId('slippage').value);
+    const stage = byId('phase').value === 'selection' ? 'development' : 'review';
+    const rows = (study?.metrics || []).filter(x => x.slippage === slip && x.stage === stage);
+    const exposure = new Map((study?.attribution || []).filter(x => x.slippage === slip)
+      .map(x => [`${x.sample}/${x.strategy}`, x.cash_exposure_proxy]));
+    const verdict = study?.decision.qualified ? '组合候选通过按时间划分的历史复核' : '组合候选保留在历史研究中';
+    byId('info').textContent = study ? verdict : '等待生成组合构建回放';
+    table(byId('construction-results'), ['样本','组合','累计净收益','最大回撤','年化波动','平均现金','费用','现金暴露项'],
+      rows.map(x => {
+        const estimate = exposure.get(`${x.sample}/${x.strategy}`);
+        return [sampleNames[x.sample] || x.sample,study.labels[x.strategy],pct(x.net),pct(x.drawdown),
+          pct(x.volatility),pct(x.cash),yuan(x.fees),estimate === undefined ? '—' : pp(estimate)];
+      }), '暂无组合研究结果。');
+    return;
+  }
   if (mode === 'frequency') {
     const study = data.frequency;
     const slip = Number(byId('slippage').value);
@@ -262,14 +292,21 @@ function render() {
   byId('factor-panel').hidden = mode !== 'replay' || !state?.factors?.length;
   if (!byId('factor-panel').hidden) table(byId('factors'), ['因子','月度平均秩 IC','IC 为正的月份','头尾组月均收益差'],
     state.factors.map(row => [row.name,row.ic.toFixed(3),`${row.positive} / ${row.months}`,pct(row.spread)]), '无足够配对行情。');
+  byId('attribution-panel').hidden = mode !== 'forward';
+  if (mode === 'forward') {
+    table(byId('attribution-results'), ['组合','截至','观测日','日收益差合计','现金暴露项','其余差异'],
+      Object.entries(data.forward_attribution || {}).map(([key,row]) =>
+        [data.labels[key],row.last,String(row.days),pp(row.relative),pp(row.cash_proxy),pp(row.remainder)]),
+      '等待产生持仓并取得配对收盘记录。');
+  }
 }
 
 function selectMode(value) {
   mode = value;
-  ['forward','replay','execution','frequency'].forEach(key => byId(key).setAttribute('aria-pressed',key === mode));
+  ['forward','replay','execution','frequency','construction'].forEach(key => byId(key).setAttribute('aria-pressed',key === mode));
   byId('sample').hidden = mode !== 'replay';
-  byId('slippage').hidden = !['execution','frequency'].includes(mode);
-  byId('phase').hidden = mode !== 'frequency';
+  byId('slippage').hidden = !['execution','frequency','construction'].includes(mode);
+  byId('phase').hidden = !['frequency','construction'].includes(mode);
   render();
 }
 async function refresh() {
@@ -281,7 +318,7 @@ async function refresh() {
     selectMode(mode);
   } catch (error) { byId('status').textContent = '暂时无法读取本地账本。' + error.message; }
 }
-['forward','replay','execution','frequency'].forEach(key => byId(key).onclick = () => selectMode(key));
+['forward','replay','execution','frequency','construction'].forEach(key => byId(key).onclick = () => selectMode(key));
 byId('portfolio').onchange = byId('sample').onchange = byId('slippage').onchange = byId('phase').onchange = render;
 window.addEventListener('resize',render); refresh(); window.setInterval(refresh,30000);
 </script>

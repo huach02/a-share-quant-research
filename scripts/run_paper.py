@@ -12,6 +12,7 @@ from threading import Event, Thread
 import pandas as pd
 
 from download_panel import ROOT
+from paper_construction import forward_attribution
 from paper_data import (CHINA, MEMBERS, SAMPLES, next_session, online_quotes, online_series, planned_session,
                         previous_month_signal, replay_quotes, session_quotes)
 from paper_frequency import FORWARD_FREQUENCY, LABELS as FREQUENCY_LABELS, cadence_due, checkpoints, prior_week
@@ -261,6 +262,7 @@ def forward(now, *, prepare_preview=False):
         state['preview'] = {'date': str(today), 'target': targets_for('candidate', state['books']['candidate'], *ranks)}
         state['preview']['overlays'] = {key: targets_for(key, state['books'][key], scores, ranks[1])
                                         for key, scores in signals.items()}
+    benchmark_returns = market.pct_change(fill_method=None)
     for day in dates:
         raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
         if day.date() < today:
@@ -274,6 +276,9 @@ def forward(now, *, prepare_preview=False):
         ready = ranks if day.date() == today and month_signal else None
         advance(state, str(day.date()), raws, adjs, ready, signal_ranks=signals if ready is not None else None,
                 scheduled_ranks=scheduled if day.date() == today else None)
+        index_move = benchmark_returns.at[day]
+        if state['history'][-1]['date'] == str(day.date()) and pd.notna(index_move):
+            state['history'][-1]['benchmark_return'] = float(index_move)
         for code, (_, close) in adjs.items():
             state['anchors'][code] = [str(day.date()), close]
     state['source'] = '腾讯证券收盘日线'
@@ -338,6 +343,8 @@ def serve(port):
                 execution = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else None
                 study = OUTPUT / 'frequency_study.json'
                 frequency = json.loads(study.read_text(encoding='utf-8')) if study.is_file() else None
+                study = OUTPUT / 'construction_study.json'
+                construction = json.loads(study.read_text(encoding='utf-8')) if study.is_file() else None
                 cadence = {}
                 for key, mode in FORWARD_FREQUENCY.items():
                     book = state['books'].get(key, {}) if state else {}
@@ -346,7 +353,8 @@ def serve(port):
                                     'next': next_dates(now, mode if last else 'monthly', start_after=state['last'] if state else None)}
                 data = {'forward': state, 'replays': replays, 'status': status, 'calendar': next_dates(now),
                         'labels': FORWARD_BOOKS, 'market': latest_watch or archived_observation(), 'contracts': orders_ready,
-                        'execution': execution, 'frequency': frequency, 'cadence': cadence}
+                        'execution': execution, 'frequency': frequency, 'construction': construction, 'cadence': cadence,
+                        'forward_attribution': forward_attribution(state['history']) if state else {}}
                 self.respond(json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), 'application/json; charset=utf-8')
             else:
                 self.send_error(404)

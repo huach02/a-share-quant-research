@@ -158,7 +158,7 @@ def fill(account, order, day, raw, adjusted):
 
 
 def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selected=None, signal_ranks=None,
-            scheduled_ranks=None):
+            scheduled_ranks=None, target_books=None):
     if state['last'] and day <= state['last']:
         return
     row = {'date': day, 'books': {}}
@@ -190,7 +190,7 @@ def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selecte
         row['books'][key] = {'nav': nav, 'cash': account['cash'], 'positions': len(account['units']), 'stale': stale,
                              'turnover': traded / nav}
     if ranks is not None:
-        record_targets(state, day, raw, adjusted, ranks, exposure, selected, signal_ranks)
+        record_targets(state, day, raw, adjusted, ranks, exposure, selected, signal_ranks, target_books)
     for key, (scores, risk) in (scheduled_ranks or {}).items():
         target = targets_for(key, state['books'][key], scores, risk, exposure=exposure)
         queue_targets(state, key, day, target, raw, adjusted)
@@ -198,14 +198,14 @@ def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selecte
     state['last'] = day
 
 
-def record_targets(state, day, raw, adjusted, ranks, exposure=EXPOSURE, selected=None, signal_ranks=None):
+def record_targets(state, day, raw, adjusted, ranks, exposure=EXPOSURE, selected=None, signal_ranks=None, target_books=None):
     scores, risk = ranks
     candidate = state['books']['candidate']
     if selected is None:
         selected = select_weights(scores, candidate['units'], NAME_COUNT, RETAIN_RANK)
     replacements = len(set(selected.index).difference(candidate['targets']))
     for key, account in state['books'].items():
-        if key in FORWARD_FREQUENCY:
+        if key in FORWARD_FREQUENCY or target_books is not None and key not in target_books:
             continue
         if key == 'control':
             target = matched_control(scores.index, account['targets'], replacements, day)
