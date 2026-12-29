@@ -1,15 +1,17 @@
 import sys
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
-from paper_data import next_session, trading_month_end
-from paper_strategy import advance, initial_state, matched_control
+from paper_data import CHINA, next_session, trading_month_end, verified_sessions
+from paper_strategy import advance, initial_state, matched_control, new_account
+from run_paper import forward
 
 
 class PaperStrategyTest(unittest.TestCase):
@@ -57,6 +59,61 @@ class PaperStrategyTest(unittest.TestCase):
         self.assertTrue(trading_month_end(date(2026, 12, 31)))
         self.assertEqual(next_session(date(2026, 12, 31)), date(2027, 1, 4))
         self.assertEqual(next_session(date(2027, 1, 4)), date(2027, 1, 5))
+
+    def test_pnl_reconciles_exit_retry_then_buy_at_the_same_open(self):
+        state = initial_state('2027-01-04', 'test')
+        exit_code, entry_code = self.codes[:2]
+        account = new_account('retry_exit')
+        account.update(cash=0., units={exit_code: 50.}, marks={exit_code: 20.})
+        state['books'] = {'candidate': account}
+        account['pending'] = [
+            {'signal': '2026-12-31', 'code': exit_code, 'side': 'sell', 'shares': 100, 'all': True, 'wait': 1, 'ref': 10.},
+            {'signal': '2026-12-31', 'code': entry_code, 'side': 'buy', 'shares': 100, 'all': False, 'wait': 2, 'ref': 7.},
+        ]
+        advance(state, '2027-01-04', {exit_code: (9.5, 9.7)}, {exit_code: (19., 19.4)})
+        day1 = state['history'][-1]['books']['candidate']
+        self.assertTrue(state['orders'][0]['retry_scheduled'])
+        self.assertAlmostEqual(day1['pnl']['overnight'], -50.)
+        self.assertAlmostEqual(day1['pnl']['intraday'], 20.)
+        advance(state, '2027-01-05', {exit_code: (10., 10.1), entry_code: (7., 8.)},
+                {exit_code: (20., 20.2), entry_code: (14., 16.)})
+        self.assertEqual([order['side'] for order in state['orders'][1:]], ['sell', 'buy'])
+        self.assertTrue(all(order['filled'] == 100 for order in state['orders'][1:]))
+        day2 = state['history'][-1]['books']['candidate']
+        self.assertAlmostEqual(day2['pnl']['overnight'], 30.)
+        self.assertAlmostEqual(day2['pnl']['intraday'], 100.)
+        self.assertAlmostEqual(day2['pnl']['fees'], sum(order['fee'] for order in state['orders'][1:]))
+        self.assertAlmostEqual(day2['nav'] - day1['nav'], 130. - day2['pnl']['fees'])
+        self.assertEqual(account['pending'], [])
+
+    def test_calendar_rejects_omitted_sessions_and_requires_last_booked_close(self):
+        current = date(2027, 1, 5)
+        calendar = pd.to_datetime(['2026-12-31', '2027-01-04', '2027-01-05'])
+        self.assertTrue(verified_sessions(calendar, current, '2026-12-31').equals(calendar[1:]))
+        self.assertTrue(verified_sessions(calendar, current, None).equals(calendar[-1:]))
+        with self.assertRaisesRegex(ValueError, '2027-01-04'):
+            verified_sessions(calendar.delete(1), current, '2026-12-31')
+        with self.assertRaisesRegex(ValueError, '2026-12-31'):
+            verified_sessions(calendar[1:], current, '2026-12-31')
+        with self.assertRaisesRegex(ValueError, '2027-01-01'):
+            verified_sessions(calendar.insert(1, pd.Timestamp('2027-01-01')), current, '2026-12-31')
+
+    def test_forward_gap_does_not_advance_pending_orders(self):
+        state = initial_state('2026-12-31', 'forward')
+        state.update(last='2026-12-31', anchors={})
+        state['books']['candidate']['pending'] = [{'code': '600000', 'wait': 1}]
+        snapshot = deepcopy(state)
+        index_data = pd.DataFrame({'close': [100., 101.]},
+                                  index=pd.to_datetime(['2026-12-31', '2027-01-05']))
+        with (patch('run_paper.adapt_forward_state', return_value=state),
+              patch('run_paper.online_series', return_value=index_data),
+              patch('run_paper.online_quotes') as quotes,
+              patch('run_paper.persist') as write):
+            with self.assertRaisesRegex(ValueError, '2027-01-04'):
+                forward(datetime(2027, 1, 5, 18, 1, tzinfo=CHINA))
+            quotes.assert_not_called()
+            write.assert_not_called()
+        self.assertEqual(state, snapshot)
 
 
 if __name__ == '__main__':

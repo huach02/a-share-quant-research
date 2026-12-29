@@ -1,7 +1,7 @@
 """Monthly signals and a long-only virtual exchange. No broker interface."""
 from dataclasses import replace
 from hashlib import sha256
-from math import floor, isfinite
+from math import floor, isclose, isfinite
 
 import pandas as pd
 
@@ -16,6 +16,7 @@ CAPITAL = 100_000
 EXPOSURE = .95
 NAME_COUNT = 10
 RETAIN_RANK = 15
+MIN_SIGNAL_NAMES = 35
 VOLUME_FACTOR = 'volume_pressure'
 CORE_FACTORS = ['momentum_12_1', 'momentum_6_1', 'reversal_1m', 'low_idio_vol']
 BOOKS = {'candidate': '等权量价', 'downside': '下行波动配权', 'control': '换股数匹配对照'}
@@ -47,12 +48,12 @@ def factor_inputs(bars, market):
     return features, extra, 1 / down.clip(lower=.5 * median, upper=2 * median, axis=0)
 
 
-def factor_ranks(inputs, day):
+def factor_ranks(inputs, day, *, minimum=MIN_SIGNAL_NAMES):
     features, extra, _risk = inputs
     factors = pd.DataFrame({code: feature.loc[day, CORE_FACTORS] for code, feature in features.items()}).T
     factors[VOLUME_FACTOR] = pd.Series({code: feature.at[day, VOLUME_FACTOR] for code, feature in extra.items()})
     factors = factors.replace([float('inf'), float('-inf')], float('nan')).dropna()
-    if len(factors) < 35:
+    if len(factors) < minimum:
         raise ValueError(f'Only {len(factors)} securities have complete usable factors on {day.date()}')
     return factors.rank(pct=True).sub(.5)
 
@@ -75,9 +76,9 @@ def targets_for(book, account, scores, risk, selected=None, *, exposure=EXPOSURE
     return (weights * exposure).to_dict()
 
 
-def matched_control(eligible, previous, replacements, day):
+def matched_control(eligible, previous, replacements, day, *, seed='paper-control-v1'):
     def shuffle_key(code):
-        return sha256(f'paper-control-v1/{day}/{code}'.encode()).digest()
+        return sha256(f'{seed}/{day}/{code}'.encode()).digest()
 
     incumbents = set(previous)
     retained = sorted(incumbents.intersection(eligible), key=shuffle_key)[:NAME_COUNT - replacements]
@@ -163,8 +164,13 @@ def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selecte
         return
     row = {'date': day, 'books': {}}
     for key, account in state['books'].items():
+        marks = account['marks']
+        prior_nav = account['cash'] + sum(units * marks[code] for code, units in account['units'].items())
+        overnight = sum(units * (adjusted[code][0] - marks[code]) for code, units in account['units'].items()
+                        if code in adjusted)
         pending = []
-        traded = 0.
+        traded, fees = 0., 0.
+        execution = account.get('execution')
         for order in account['pending']:
             order['wait'] -= 1
             if order['wait']:
@@ -172,23 +178,31 @@ def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selecte
             else:
                 result = fill(account, order, day, raw, adjusted)
                 traded += result['notional']
-                if (account.get('execution') == 'retry_buy' and order['side'] == 'buy' and
-                        not order.get('retried') and result['status'] in RETRYABLE):
+                fees += result['fee']
+                retry_buy = execution == 'retry_buy' and order['side'] == 'buy'
+                retry_exit = execution == 'retry_exit' and order['side'] == 'sell' and order['all']
+                if (retry_buy or retry_exit) and not order.get('retried') and result['status'] in RETRYABLE:
                     pending.append({**order, 'wait': 1, 'retried': True})
                     result['retry_scheduled'] = True
                 state['orders'].append({'book': key, **result})
         account['pending'] = pending
         stale = 0
-        for code in account['units']:
+        intraday = 0.
+        for code, units in account['units'].items():
             if code in adjusted:
-                account['marks'][code] = adjusted[code][1]
+                opening, close = adjusted[code]
+                intraday += units * (close - opening)
+                marks[code] = close
             else:
                 stale += 1
-        nav = account['cash'] + sum(units * account['marks'][code] for code, units in account['units'].items())
+        nav = account['cash'] + sum(units * marks[code] for code, units in account['units'].items())
         if account['cash'] < -1e-7 or not isfinite(nav) or nav <= 0:
             raise ValueError('Invalid virtual account balance')
+        if not isclose(nav, prior_nav + overnight + intraday - fees, rel_tol=1e-10, abs_tol=1e-6):
+            raise ValueError(f'Unreconciled paper P&L for {key} on {day}')
         row['books'][key] = {'nav': nav, 'cash': account['cash'], 'positions': len(account['units']), 'stale': stale,
-                             'turnover': traded / nav}
+                             'turnover': traded / nav,
+                             'pnl': {'overnight': overnight, 'intraday': intraday, 'fees': fees}}
     if ranks is not None:
         record_targets(state, day, raw, adjusted, ranks, exposure, selected, signal_ranks, target_books)
     for key, (scores, risk) in (scheduled_ranks or {}).items():

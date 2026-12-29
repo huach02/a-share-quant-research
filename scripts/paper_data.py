@@ -40,6 +40,25 @@ def next_session(day):
     return None
 
 
+def verified_sessions(calendar, today, previous):
+    """Return only the unbooked sessions after matching the exchange calendar."""
+    first = date.fromisoformat(previous) if previous else today
+    expected = []
+    current = first
+    while current <= today:
+        if planned_session(current):
+            expected.append(pd.Timestamp(current))
+        current += timedelta(days=1)
+    observed = calendar[(calendar >= pd.Timestamp(first)) & (calendar <= pd.Timestamp(today))]
+    if observed.tolist() != expected:
+        missing = ', '.join(str(day.date()) for day in pd.DatetimeIndex(expected).difference(observed))
+        unexpected = ', '.join(str(day.date()) for day in observed.difference(pd.DatetimeIndex(expected)))
+        details = '；'.join(part for part in [f'缺少 {missing}' if missing else '',
+                                             f'额外 {unexpected}' if unexpected else ''] if part)
+        raise ValueError(f'指数日线与交易日历不符（{details or "日期重复或顺序异常"}）')
+    return observed[1:] if previous else observed
+
+
 def trading_month_end(day):
     following = next_session(day)
     return planned_session(day) and following is not None and following.month != day.month

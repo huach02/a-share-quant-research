@@ -14,7 +14,7 @@ import pandas as pd
 from download_panel import ROOT
 from paper_construction import forward_attribution
 from paper_data import (CHINA, MEMBERS, SAMPLES, next_session, online_quotes, online_series, planned_session,
-                        previous_month_signal, replay_quotes, session_quotes)
+                        previous_month_signal, replay_quotes, session_quotes, verified_sessions)
 from paper_frequency import FORWARD_FREQUENCY, LABELS as FREQUENCY_LABELS, cadence_due, checkpoints, prior_week
 from paper_signals import OVERLAY_COVERAGE, close_matrix, contract_intensity, market_state, overlay, shock_factors
 from paper_strategy import (CAPITAL, EXECUTION_BOOKS, FORWARD_BOOKS, SIGNAL_BOOKS, VOLUME_FACTOR, advance, date_ranks,
@@ -38,6 +38,12 @@ def summary(state):
                        'turnover': sum(row.get('turnover', 0.) for row in daily) * 252 / max(1, len(daily)),
                        'fees': sum(row['fee'] for row in orders),
                        'fills': sum(row['filled'] > 0 for row in orders), 'attempts': len(orders)}
+        audited = [(row['date'], row['books'][key]['pnl']) for row in state['history']
+                   if key in row['books'] and 'pnl' in row['books'][key]]
+        if audited:
+            result[key]['pnl'] = {'from': audited[0][0], 'through': audited[-1][0], 'days': len(audited),
+                                  **{part: sum(entry[part] for _, entry in audited)
+                                     for part in ('overnight', 'intraday', 'fees')}}
     return result
 
 
@@ -200,9 +206,9 @@ def forward(now, *, prepare_preview=False):
     today = now.date()
     if now.hour < 18 or not planned_session(today):
         return '等待交易日 18:00 后的收盘数据'
-    if state is not None and state['last'] >= str(today):
-        return '当日行情与账本已同步'
     previous = state['last'] if state else None
+    if previous and previous >= str(today):
+        return '当日行情与账本已同步'
     following = next_session(today)
     date_points = checkpoints(today, following)
     month_signal = 'monthly' in date_points
@@ -216,7 +222,6 @@ def forward(now, *, prepare_preview=False):
     market = index_daily.close.dropna()
     if market.empty or market.index[-1].date() != today:
         raise ValueError('行情源尚未返回今日指数收盘数据')
-    dates = [day for day in market.index if day.date() >= today or previous and str(day.date()) > previous]
     if state is None:
         state = initial_state(str(today), 'forward')
         state['started_at'] = now.isoformat(timespec='seconds')
@@ -231,6 +236,7 @@ def forward(now, *, prepare_preview=False):
         if first < market.index[0].date():
             index_daily = online_series('sh000905', first, today)
             market = index_daily.close.dropna()
+    dates = verified_sessions(market.index, today, previous)
     raw, adjusted = online_quotes(first, today, market, universe, state['anchors'])
     monitor = dict(adjusted)
     day_today = market.index[-1]
@@ -345,6 +351,8 @@ def serve(port):
                 frequency = json.loads(study.read_text(encoding='utf-8')) if study.is_file() else None
                 study = OUTPUT / 'construction_study.json'
                 construction = json.loads(study.read_text(encoding='utf-8')) if study.is_file() else None
+                study = OUTPUT / 'strategy_review.json'
+                strategy_review = json.loads(study.read_text(encoding='utf-8')) if study.is_file() else None
                 cadence = {}
                 for key, mode in FORWARD_FREQUENCY.items():
                     book = state['books'].get(key, {}) if state else {}
@@ -354,6 +362,7 @@ def serve(port):
                 data = {'forward': state, 'replays': replays, 'status': status, 'calendar': next_dates(now),
                         'labels': FORWARD_BOOKS, 'market': latest_watch or archived_observation(), 'contracts': orders_ready,
                         'execution': execution, 'frequency': frequency, 'construction': construction, 'cadence': cadence,
+                        'strategy_review': strategy_review,
                         'forward_attribution': forward_attribution(state['history']) if state else {}}
                 self.respond(json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), 'application/json; charset=utf-8')
             else:

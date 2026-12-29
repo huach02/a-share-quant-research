@@ -31,6 +31,7 @@
     table { width:100%; border-collapse:collapse; white-space:nowrap; font-variant-numeric:tabular-nums; }
     th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); } th { color:var(--muted); position:sticky; top:0; background:var(--panel); }
     .note { margin:6px 0 10px; } .positive { color:var(--teal); } .negative { color:#ffa5a0; }
+    #attribution-panel + .panel, #review-view > .panel + .panel { margin-top:14px; }
     [hidden] { display:none!important; }
     @media(max-width:780px) { main { padding:22px 14px; } header { display:block; } .status { text-align:left; margin-top:10px; } .cards,.details { grid-template-columns:1fr; } .market-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .card ul { max-width:400px; } }
   </style>
@@ -47,6 +48,7 @@
     <button id="execution" aria-pressed="false">执行实验</button>
     <button id="frequency" aria-pressed="false">调仓频率</button>
     <button id="construction" aria-pressed="false">组合构建</button>
+    <button id="review" aria-pressed="false">策略复核</button>
     <select id="sample" aria-label="历史样本" hidden></select>
     <select id="slippage" aria-label="模拟滑点" hidden>
       <option value="10">单边滑点 10 bp</option>
@@ -91,6 +93,11 @@
     <p class="note muted">日收益差按日加总，单位为百分点。现金暴露项使用前一日现金占比之差与当日中证 500 涨跌估算。</p>
     <div id="attribution-results" class="table-wrap"></div>
   </section>
+  <section class="panel" id="pnl-panel" hidden>
+    <div class="section-head"><h2>收盘损益对账</h2></div>
+    <p class="note muted">上日持仓计隔夜损益，开盘成交后的持仓计日内损益，交易费用单列。覆盖期从开始保存损益明细的交易日起算。</p>
+    <div id="pnl-results" class="table-wrap"></div>
+  </section>
   </div>
   <section class="panel" id="execution-panel" hidden>
     <div class="section-head"><h2>相同股票目标下的执行结果</h2></div>
@@ -107,6 +114,23 @@
     <p class="note muted">统一因子、目标仓位和成交规则。现金暴露项为相对等权量价的日收益差估计，按日加总，单位为百分点。</p>
     <div id="construction-results" class="table-wrap"></div>
   </section>
+  <div id="review-view" hidden>
+    <section class="panel" id="selection-panel">
+      <div class="section-head"><h2>量价评分与随机选股对照</h2></div>
+      <p class="note muted" id="control-note"></p>
+      <div id="selection-results" class="table-wrap"></div>
+    </section>
+    <section class="panel">
+      <div class="section-head"><h2>按已兑现表现调整因子权重</h2></div>
+      <p class="note muted" id="adaptive-note"></p>
+      <div id="adaptive-results" class="table-wrap"></div>
+    </section>
+    <section class="panel">
+      <div class="section-head"><h2>完整卖出失败后再试一次</h2></div>
+      <p class="note muted">目标股票与等权量价相同。只对全仓卖出且遇缺价或触发价格保护的订单，在下一交易日沿用原保护线重试。</p>
+      <div id="exit-results" class="table-wrap"></div>
+    </section>
+  </div>
 </main>
 <script>
 const byId = id => document.getElementById(id);
@@ -117,9 +141,11 @@ const yuan = value => '¥' + number.format(value);
 const pct = value => (100 * value).toFixed(2) + '%';
 const pp = value => (100 * value).toFixed(2);
 const positive = value => value < 0 ? 'negative' : value > 0 ? 'positive' : '';
+const researchViews = ['execution','frequency','construction','review'];
+const views = ['forward','replay',...researchViews];
 let data;
 const initialMode = new URLSearchParams(location.search).get('view');
-let mode = ['replay','execution','frequency','construction'].includes(initialMode) ? initialMode : 'forward';
+let mode = views.includes(initialMode) ? initialMode : 'forward';
 
 function node(tag, value, className) {
   const result = document.createElement(tag);
@@ -184,10 +210,35 @@ function draw(history, keys) {
 function render() {
   if (!data) return;
   byId('status').textContent = data.status.message;
-  byId('book-view').hidden = ['execution','frequency','construction'].includes(mode);
+  byId('book-view').hidden = researchViews.includes(mode);
   byId('execution-panel').hidden = mode !== 'execution';
   byId('frequency-panel').hidden = mode !== 'frequency';
   byId('construction-panel').hidden = mode !== 'construction';
+  byId('review-view').hidden = mode !== 'review';
+  if (mode === 'review') {
+    const study = data.strategy_review;
+    const slip = Number(byId('slippage').value);
+    const phase = byId('phase').value;
+    const rows = (study?.results || []).filter(row => row.slippage === slip && row.stage === phase);
+    byId('info').textContent = study ? '选股对照与候选规则均为历史回放' : '等待生成策略复核';
+    byId('control-note').textContent = study
+      ? `每段 ${study.controls_per_case} 组固定随机序列，尽量匹配月度目标换股数，并使用相同的整手、费用和撮合规则。`
+      : '';
+    table(byId('selection-results'), ['样本','量价净收益','随机净收益中位','随机中间 80%','量价分位','平均现金（量价 / 随机中位）'],
+      rows.map(row => [sampleNames[row.sample],pct(row.base.net),pct(row.control_center),
+        `${pct(row.control_low)} 至 ${pct(row.control_high)}`,pct(row.control_rank),`${pct(row.base.cash)} / ${pct(row.control_cash)}`]),
+      '暂无选股对照结果。');
+    byId('adaptive-note').textContent = study?.decision.adaptive?.passed
+      ? '达到预设历史门槛，仍待独立前向验证。'
+      : '使用已走完整个持有期的历史排序表现。保留最低样本门槛并限制调整幅度。';
+    table(byId('adaptive-results'), ['样本','原净收益','调权净收益','原最大回撤','调权最大回撤','调权年化双边换手'],
+      rows.filter(row => row.adaptive).map(row => [sampleNames[row.sample],pct(row.base.net),pct(row.adaptive.net),
+        pct(row.base.drawdown),pct(row.adaptive.drawdown),`${row.adaptive.turnover.toFixed(2)} 倍`]), '暂无因子调权结果。');
+    table(byId('exit-results'), ['样本','重试成交 / 尝试','原执行净收益','重试净收益','原最大回撤','重试最大回撤'],
+      rows.map(row => [sampleNames[row.sample],`${row.retry_filled} / ${row.retry_attempts}`,pct(row.base.net),pct(row.retry.net),
+        pct(row.base.drawdown),pct(row.retry.drawdown)]), '暂无退出执行结果。');
+    return;
+  }
   if (mode === 'construction') {
     const study = data.construction;
     const slip = Number(byId('slippage').value);
@@ -293,20 +344,27 @@ function render() {
   if (!byId('factor-panel').hidden) table(byId('factors'), ['因子','月度平均秩 IC','IC 为正的月份','头尾组月均收益差'],
     state.factors.map(row => [row.name,row.ic.toFixed(3),`${row.positive} / ${row.months}`,pct(row.spread)]), '无足够配对行情。');
   byId('attribution-panel').hidden = mode !== 'forward';
+  byId('pnl-panel').hidden = mode !== 'forward';
   if (mode === 'forward') {
     table(byId('attribution-results'), ['组合','截至','观测日','日收益差合计','现金暴露项','其余差异'],
       Object.entries(data.forward_attribution || {}).map(([key,row]) =>
         [data.labels[key],row.last,String(row.days),pp(row.relative),pp(row.cash_proxy),pp(row.remainder)]),
       '等待产生持仓并取得配对收盘记录。');
+    table(byId('pnl-results'), ['组合','覆盖日期','观测日','隔夜损益','日内损益','费用','合计损益'],
+      keys.filter(key => state.summary[key]?.pnl).map(key => {
+        const pnl = state.summary[key].pnl;
+        return [data.labels[key],`${pnl.from} 至 ${pnl.through}`,String(pnl.days),yuan(pnl.overnight),
+          yuan(pnl.intraday),yuan(pnl.fees),yuan(pnl.overnight + pnl.intraday - pnl.fees)];
+      }), '等待新收盘账本生成损益明细。');
   }
 }
 
 function selectMode(value) {
   mode = value;
-  ['forward','replay','execution','frequency','construction'].forEach(key => byId(key).setAttribute('aria-pressed',key === mode));
+  views.forEach(key => byId(key).setAttribute('aria-pressed',key === mode));
   byId('sample').hidden = mode !== 'replay';
-  byId('slippage').hidden = !['execution','frequency','construction'].includes(mode);
-  byId('phase').hidden = !['frequency','construction'].includes(mode);
+  byId('slippage').hidden = !researchViews.includes(mode);
+  byId('phase').hidden = !['frequency','construction','review'].includes(mode);
   render();
 }
 async function refresh() {
@@ -318,7 +376,7 @@ async function refresh() {
     selectMode(mode);
   } catch (error) { byId('status').textContent = '暂时无法读取本地账本。' + error.message; }
 }
-['forward','replay','execution','frequency','construction'].forEach(key => byId(key).onclick = () => selectMode(key));
+views.forEach(key => byId(key).onclick = () => selectMode(key));
 byId('portfolio').onchange = byId('sample').onchange = byId('slippage').onchange = byId('phase').onchange = render;
 window.addEventListener('resize',render); refresh(); window.setInterval(refresh,30000);
 </script>
