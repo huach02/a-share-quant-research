@@ -9,7 +9,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
-from paper_data import CHINA, next_session, trading_month_end, verified_sessions
+from paper_data import CHINA, next_session, verified_sessions
 from paper_strategy import advance, initial_state, matched_control, new_account
 from run_paper import forward
 
@@ -56,7 +56,6 @@ class PaperStrategyTest(unittest.TestCase):
         self.assertEqual(new, matched_control(self.codes, previous, 3, '2027-01-29'))
 
     def test_next_session_skips_new_year_market_closure(self):
-        self.assertTrue(trading_month_end(date(2026, 12, 31)))
         self.assertEqual(next_session(date(2026, 12, 31)), date(2027, 1, 4))
         self.assertEqual(next_session(date(2027, 1, 4)), date(2027, 1, 5))
 
@@ -100,17 +99,18 @@ class PaperStrategyTest(unittest.TestCase):
 
     def test_forward_gap_does_not_advance_pending_orders(self):
         state = initial_state('2026-12-31', 'forward')
-        state.update(last='2026-12-31', anchors={})
+        state.update(last='2026-12-31', anchors={'600000': ['2025-12-31', 10.]})
         state['books']['candidate']['pending'] = [{'code': '600000', 'wait': 1}]
         snapshot = deepcopy(state)
         index_data = pd.DataFrame({'close': [100., 101.]},
                                   index=pd.to_datetime(['2026-12-31', '2027-01-05']))
         with (patch('run_paper.adapt_forward_state', return_value=state),
-              patch('run_paper.online_series', return_value=index_data),
+              patch('run_paper.online_series', return_value=index_data) as index_quotes,
               patch('run_paper.online_quotes') as quotes,
               patch('run_paper.persist') as write):
             with self.assertRaisesRegex(ValueError, '2027-01-04'):
                 forward(datetime(2027, 1, 5, 18, 1, tzinfo=CHINA))
+            index_quotes.assert_called_once_with('sh000905', date(2025, 12, 31), date(2027, 1, 5))
             quotes.assert_not_called()
             write.assert_not_called()
         self.assertEqual(state, snapshot)

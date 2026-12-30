@@ -4,35 +4,27 @@ import json
 import numpy as np
 import pandas as pd
 
-from download_panel import ROOT
 from paper_construction import bounded_risk_weights, cash_exposure_proxy, lot_aware_targets, risk_inputs, target_risk
-from paper_data import previous_month_signal, session_quotes
-from paper_strategy import (CAPITAL, EXPOSURE, NAME_COUNT, RETAIN_RANK, advance, date_ranks, factor_inputs,
-                            initial_state, new_account, queue_targets)
-from run_frequency_study import SAMPLES, SLIPPAGES, sample_data
+from paper_data import PAPER_OUTPUT as OUTPUT, month_end_sessions, previous_month_signal, session_quotes, write_paper_json
+from paper_research import SAMPLES, sample_data, study_states
+from paper_strategy import (CAPITAL, EXPOSURE, NAME_COUNT, RETAIN_RANK, advance, book_stats, date_ranks,
+                            factor_inputs, queue_targets)
 
 
-OUTPUT = ROOT / 'reports/local/paper'
 MODES = {'baseline': '等权量价', 'downside_mix': '同目标股下行协方差配权', 'lot_aware': '整手可成交性选股'}
+BOOK_KEYS = {'baseline': 'candidate', 'downside_mix': 'downside_mix', 'lot_aware': 'lot_aware'}
 
 
 def replay(sample):
     raw, adjusted, market = sample_data(sample)
     rank_inputs = factor_inputs(adjusted, market)
     risk = risk_inputs(adjusted, market)
-    dates = market.index[market.index.year == int(sample[-4:])]
-    states = {}
+    dates = market.loc[sample[-4:]].index
+    states = study_states(str(dates[0].date()), 'construction_research', dict.fromkeys(BOOK_KEYS.values()))
     diagnostics = []
-    for slip in SLIPPAGES:
-        state = initial_state(str(dates[0].date()), 'construction_research')
-        state['books'] = {'candidate': {**new_account(), 'slippage_bps': slip},
-                          **{mode: {**new_account(), 'slippage_bps': slip} for mode in MODES if mode != 'baseline'}}
-        states[slip] = state
-    key_map = {'baseline': 'candidate', 'downside_mix': 'downside_mix', 'lot_aware': 'lot_aware'}
-
-    for pos, day in enumerate(dates):
-        month_end = pos + 1 < len(dates) and dates[pos + 1].month != day.month
-        ranks = date_ranks(rank_inputs, day, previous_month_signal(day, market.index)) if month_end else None
+    month_ends = month_end_sessions(dates)
+    for day in dates:
+        ranks = date_ranks(rank_inputs, day, previous_month_signal(day, market.index)) if day in month_ends else None
         label = str(day.date())
         raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
         for slip, state in states.items():
@@ -51,28 +43,27 @@ def replay(sample):
                                 'lot_swaps': swaps})
 
     rows, differences = [], []
+    benchmark = market.pct_change(fill_method=None).reindex(dates).fillna(0.)
     for slip, state in states.items():
-        daily = {name: pd.DataFrame([point['books'][key] for point in state['history']], index=dates)
-                 for name, key in key_map.items()}
-        benchmark = market.pct_change(fill_method=None).reindex(dates).fillna(0.)
-        base = daily['baseline']
-        for name, key in key_map.items():
-            leg = daily[name]
-            rows.append(measure(sample, slip, name, leg, [row for row in state['orders'] if row['book'] == key]))
+        daily = {name: [point['books'][key] for point in state['history']] for name, key in BOOK_KEYS.items()}
+        base = pd.DataFrame(daily['baseline'], index=dates)
+        for name, key in BOOK_KEYS.items():
+            leg = pd.DataFrame(daily[name], index=dates)
+            stats = book_stats(daily[name], [row for row in state['orders'] if row['book'] == key])
+            rows.append(measure(sample, slip, name, leg, stats))
             if name != 'baseline':
                 differences.append(attribution(sample, slip, name, leg, base, benchmark))
     return rows, differences, diagnostics
 
 
-def measure(sample, slip, name, daily, orders):
+def measure(sample, slip, name, daily, stats):
     wealth = pd.Series([CAPITAL, *daily.nav])
     returns = wealth.pct_change(fill_method=None).dropna().to_numpy()
     return {'sample': sample, 'stage': 'review' if sample.endswith('2026') else 'development',
-            'slippage': slip, 'strategy': name, 'net': float(wealth.iloc[-1] / CAPITAL - 1),
-            'drawdown': float((wealth / wealth.cummax() - 1).min()),
-            'cash': float((daily.cash / daily.nav).mean()), 'turnover': float(daily.turnover.mean() * 252),
+            'slippage': slip, 'strategy': name, 'net': stats['return'], 'drawdown': stats['drawdown'],
+            'cash': stats['mean_cash'], 'turnover': stats['turnover'],
             'volatility': float(np.std(returns, ddof=1) * np.sqrt(252)), 'positions': float(daily.positions.mean()),
-            'fees': sum(order['fee'] for order in orders)}
+            'fees': stats['fees']}
 
 
 def attribution(sample, slip, name, daily, base, index):
@@ -115,10 +106,7 @@ def main():
     pd.DataFrame(exposure).to_csv(OUTPUT / 'construction_attribution.csv', index=False)
     pd.DataFrame(diagnostics).to_csv(OUTPUT / 'construction_targets.csv', index=False)
     study = {'labels': MODES, 'metrics': rows, 'attribution': exposure, 'decision': decision(rows)}
-    path = OUTPUT / 'construction_study.json'
-    temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(study, ensure_ascii=False, allow_nan=False), encoding='utf-8')
-    temporary.replace(path)
+    write_paper_json(OUTPUT / 'construction_study.json', study)
     print(json.dumps(study['decision'], ensure_ascii=False, allow_nan=False), flush=True)
 
 

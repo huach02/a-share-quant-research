@@ -5,6 +5,7 @@ from scipy.optimize import minimize
 
 from additional_factors import market_residual
 from paper_signals import close_matrix
+from paper_strategy import account_value
 from portfolio import select_weights
 
 
@@ -57,17 +58,13 @@ def bounded_risk_weights(reference, inputs, day):
     return pd.Series(gross * target, index=reference.index), covariance, True
 
 
-def paper_nav(account):
-    return account['cash'] + sum(units * account['marks'][code] for code, units in account['units'].items())
-
-
 def lot_aware_targets(scores, account, raw_close, exposure, size, retain):
     """Swap up to two new names for nearby ranks with materially less whole-lot loss."""
     ranking = scores.dropna().sort_index().sort_values(ascending=False, kind='stable')
     rank = {code: position for position, code in enumerate(ranking.index)}
     equal = select_weights(scores, account['units'], size, retain)
     selected = equal.index.to_list()
-    target_yuan = paper_nav(account) * exposure / size
+    target_yuan = account_value(account) * exposure / size
     lot = pd.Series(raw_close, dtype=float).mul(100).where(lambda price: price.gt(0))
     fillable = (target_yuan // lot).mul(lot).div(target_yuan)
     switched = 0

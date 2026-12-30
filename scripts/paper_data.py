@@ -3,18 +3,21 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta, timezone
 from hashlib import sha256
 import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pandas as pd
 
 from download_fundamental_inputs import HOLDOUT_CACHE, HOLDOUT_CODES, HOLDOUT_CONVERSION, MID_CACHE, MID_CODES, codes
 from download_lot_quotes import CACHE
-from download_panel import fetch
+from download_panel import ROOT, fetch
 from run_factor_forward_check import read_quotes
 from run_fundamental_transfer import midcap_bars
 
 
 CHINA = timezone(timedelta(hours=8), 'Asia/Shanghai')
+PAPER_OUTPUT = ROOT / 'reports/local/paper'
 SSE_2027 = [('01-01', '01-03'), ('02-05', '02-13'), ('04-03', '04-05'), ('05-01', '05-05'),
             ('06-09', '06-09'), ('09-15', '09-15'), ('10-01', '10-07')]
 COLUMNS = ['date', 'open', 'close', 'high', 'low', 'volume']
@@ -43,25 +46,15 @@ def next_session(day):
 def verified_sessions(calendar, today, previous):
     """Return only the unbooked sessions after matching the exchange calendar."""
     first = date.fromisoformat(previous) if previous else today
-    expected = []
-    current = first
-    while current <= today:
-        if planned_session(current):
-            expected.append(pd.Timestamp(current))
-        current += timedelta(days=1)
+    expected = pd.DatetimeIndex([day for day in pd.date_range(first, today) if planned_session(day.date())])
     observed = calendar[(calendar >= pd.Timestamp(first)) & (calendar <= pd.Timestamp(today))]
-    if observed.tolist() != expected:
-        missing = ', '.join(str(day.date()) for day in pd.DatetimeIndex(expected).difference(observed))
-        unexpected = ', '.join(str(day.date()) for day in observed.difference(pd.DatetimeIndex(expected)))
+    if observed.tolist() != expected.tolist():
+        missing = ', '.join(str(day.date()) for day in expected.difference(observed))
+        unexpected = ', '.join(str(day.date()) for day in observed.difference(expected))
         details = '；'.join(part for part in [f'缺少 {missing}' if missing else '',
                                              f'额外 {unexpected}' if unexpected else ''] if part)
         raise ValueError(f'指数日线与交易日历不符（{details or "日期重复或顺序异常"}）')
     return observed[1:] if previous else observed
-
-
-def trading_month_end(day):
-    following = next_session(day)
-    return planned_session(day) and following is not None and following.month != day.month
 
 
 def symbol(code):
@@ -135,6 +128,24 @@ def session_quotes(series, day):
         if values.notna().all() and (values > 0).all():
             prices[code] = (float(values.open), float(values.close))
     return prices
+
+
+def month_end_sessions(calendar):
+    """Use a following archived session to confirm the month has ended."""
+    return set(calendar[:-1][calendar[:-1].month != calendar[1:].month])
+
+
+def write_paper_json(path, value, *, indent=None):
+    temporary = NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False)
+    staged = Path(temporary.name)
+    try:
+        with temporary:
+            json.dump(value, temporary, ensure_ascii=False, allow_nan=False, indent=indent)
+            if indent is not None:
+                temporary.write('\n')
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def previous_month_signal(day, calendar):

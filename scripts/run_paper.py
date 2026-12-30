@@ -5,7 +5,6 @@ from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
-import os
 import sqlite3
 from threading import Event, Thread
 
@@ -13,15 +12,15 @@ import pandas as pd
 
 from download_panel import ROOT
 from paper_construction import forward_attribution
-from paper_data import (CHINA, MEMBERS, SAMPLES, next_session, online_quotes, online_series, planned_session,
-                        previous_month_signal, replay_quotes, session_quotes, verified_sessions)
+from paper_data import (CHINA, MEMBERS, PAPER_OUTPUT as OUTPUT, SAMPLES, month_end_sessions, next_session, online_quotes,
+                        online_series, planned_session, previous_month_signal, replay_quotes, session_quotes,
+                        verified_sessions, write_paper_json)
 from paper_frequency import FORWARD_FREQUENCY, LABELS as FREQUENCY_LABELS, cadence_due, checkpoints, prior_week
 from paper_signals import OVERLAY_COVERAGE, close_matrix, contract_intensity, market_state, overlay, shock_factors
-from paper_strategy import (CAPITAL, EXECUTION_BOOKS, FORWARD_BOOKS, SIGNAL_BOOKS, VOLUME_FACTOR, advance, date_ranks,
-                            factor_inputs, factor_ranks, initial_state, new_account, targets_for)
+from paper_strategy import (CAPITAL, EXECUTION_BOOKS, FORWARD_BOOKS, SIGNAL_BOOKS, VOLUME_FACTOR, advance, book_stats,
+                            date_ranks, factor_inputs, factor_ranks, initial_state, new_account, targets_for)
 
 
-OUTPUT = ROOT / 'reports/local/paper'
 PAGE = ROOT / 'scripts/paper_dashboard.html'
 STUDY_SNAPSHOT = ROOT / 'reports/paper_study_snapshot.json'
 STUDIES = {'execution': 'execution_upgrade.json', 'frequency': 'frequency_study.json',
@@ -33,14 +32,8 @@ def summary(state):
     result = {}
     for key in state['books']:
         daily = [row['books'][key] for row in state['history'] if key in row['books']]
-        values = pd.Series([CAPITAL, *(row['nav'] for row in daily)])
         orders = [row for row in state['orders'] if row['book'] == key]
-        result[key] = {'return': float(values.iloc[-1] / CAPITAL - 1),
-                       'drawdown': float((values / values.cummax() - 1).min()),
-                       'mean_cash': sum(row['cash'] / row['nav'] for row in daily) / max(1, len(daily)),
-                       'turnover': sum(row.get('turnover', 0.) for row in daily) * 252 / max(1, len(daily)),
-                       'fees': sum(row['fee'] for row in orders),
-                       'fills': sum(row['filled'] > 0 for row in orders), 'attempts': len(orders)}
+        result[key] = book_stats(daily, orders)
         audited = [(row['date'], row['books'][key]['pnl']) for row in state['history']
                    if key in row['books'] and 'pnl' in row['books'][key]]
         if audited:
@@ -52,17 +45,16 @@ def summary(state):
 
 def replay(sample):
     raw, adjusted, market = replay_quotes(sample)
-    dates = market.index[market.index.year == int(sample[-4:])]
+    dates = market.loc[sample[-4:]].index
     state = initial_state(str(dates[0].date()), 'replay')
     state['books'].update({key: new_account() for key in SIGNAL_BOOKS if key != 'contracts'})
     inputs = factor_inputs(adjusted, market)
     factors = shock_factors(close_matrix(adjusted), market)
     signals = {}
-    for position, day in enumerate(dates):
-        # The last observation cannot establish the next session from the archive alone.
-        month_end = position + 1 < len(dates) and dates[position + 1].month != day.month
+    month_ends = month_end_sessions(dates)
+    for day in dates:
         raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
-        ranks = date_ranks(inputs, day, previous_month_signal(day, market.index)) if month_end else None
+        ranks = date_ranks(inputs, day, previous_month_signal(day, market.index)) if day in month_ends else None
         variations = None
         if ranks is not None:
             signals[day] = ranks[0]
@@ -106,10 +98,7 @@ def replay_all():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     for sample in SAMPLES:
         state = replay(sample)
-        target = OUTPUT / f'{sample}.json'
-        with open(temporary := target.with_suffix('.tmp'), 'w', encoding='utf-8') as stream:
-            json.dump(state, stream, ensure_ascii=False, allow_nan=False)
-        os.replace(temporary, target)
+        write_paper_json(OUTPUT / f'{sample}.json', state)
         for book, stats in state['summary'].items():
             print(f"{sample} {book}: return={stats['return']:+.2%} drawdown={stats['drawdown']:.2%} "
                   f"turnover={stats['turnover']:.2f} cash={stats['mean_cash']:.2%} "
@@ -130,29 +119,27 @@ def load(db):
 
 
 def persist(db, state, previous):
-    db.execute('BEGIN IMMEDIATE')
-    current = load(db)
-    if (current['last'] if current else None) != previous:
-        db.rollback()
-        raise RuntimeError('Another forward update completed first. Reload before retrying.')
-    db.execute('INSERT OR REPLACE INTO account VALUES (1, ?)', (json.dumps(state, ensure_ascii=False, allow_nan=False),))
-    db.commit()
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        current = load(db)
+        if (current['last'] if current else None) != previous:
+            raise RuntimeError('Another forward update completed first. Reload before retrying.')
+        db.execute('INSERT OR REPLACE INTO account VALUES (1, ?)', (json.dumps(state, ensure_ascii=False, allow_nan=False),))
 
 
 def adapt_forward_state():
-    with closing(database()) as db:
+    with closing(database()) as db, db:
         db.execute('BEGIN IMMEDIATE')
         state = load(db)
-        if not state or all(key in state['books'] for key in FORWARD_BOOKS):
+        missing = [key for key in FORWARD_BOOKS if key not in state['books']] if state else []
+        if not missing:
             return state
-        for key in FORWARD_BOOKS:
-            if key not in state['books']:
-                state['books'][key] = new_account(key if key in EXECUTION_BOOKS else None)
-                if state['history']:
-                    state['history'][-1]['books'][key] = {'nav': CAPITAL, 'cash': CAPITAL, 'positions': 0,
-                                                         'stale': 0, 'turnover': 0.}
+        for key in missing:
+            state['books'][key] = new_account(key if key in EXECUTION_BOOKS else None)
+            if state['history']:
+                state['history'][-1]['books'][key] = {'nav': CAPITAL, 'cash': CAPITAL, 'positions': 0,
+                                                     'stale': 0, 'turnover': 0.}
         db.execute('UPDATE account SET state = ? WHERE id = 1', (json.dumps(state, ensure_ascii=False, allow_nan=False),))
-        db.commit()
         return state
 
 
@@ -215,16 +202,13 @@ def forward(now, *, prepare_preview=False):
     following = next_session(today)
     date_points = checkpoints(today, following)
     month_signal = 'monthly' in date_points
-    cadence_point = any(mode in date_points for mode in FORWARD_FREQUENCY.values())
+    cadence_modes = set(FORWARD_FREQUENCY.values())
+    cadence_point = bool(date_points & cadence_modes)
     preview_monthly = month_signal or prepare_preview or state is None
     pending_history = preview_monthly or cadence_point
     first = today - timedelta(days=550 if pending_history else 130)
     if previous:
         first = min(first, date.fromisoformat(previous) - timedelta(days=5))
-    index_daily = online_series('sh000905', first, today)
-    market = index_daily.close.dropna()
-    if market.empty or market.index[-1].date() != today:
-        raise ValueError('行情源尚未返回今日指数收盘数据')
     if state is None:
         state = initial_state(str(today), 'forward')
         state['started_at'] = now.isoformat(timespec='seconds')
@@ -233,14 +217,15 @@ def forward(now, *, prepare_preview=False):
     for book in state['books'].values():
         universe.update(book['units'])
         universe.update(order['code'] for order in book['pending'])
-    if universe and state['anchors']:
-        anchor_dates = [date.fromisoformat(state['anchors'][code][0]) for code in universe if code in state['anchors']]
-        first = min([first, *anchor_dates])
-        if first < market.index[0].date():
-            index_daily = online_series('sh000905', first, today)
-            market = index_daily.close.dropna()
+    anchors = state['anchors']
+    anchor_days = [date.fromisoformat(anchors[code][0]) for code in universe.intersection(anchors)]
+    first = min([first, *anchor_days])
+    index_daily = online_series('sh000905', first, today)
+    market = index_daily.close.dropna()
+    if market.empty or market.index[-1].date() != today:
+        raise ValueError('行情源尚未返回今日指数收盘数据')
     dates = verified_sessions(market.index, today, previous)
-    raw, adjusted = online_quotes(first, today, market, universe, state['anchors'])
+    raw, adjusted = online_quotes(first, today, market, universe, anchors)
     monitor = dict(adjusted)
     day_today = market.index[-1]
     try:
@@ -259,7 +244,7 @@ def forward(now, *, prepare_preview=False):
         ranks = date_ranks(inputs, day_today, previous_month_signal(day_today, market.index))
         if cadence_point or month_signal:
             previous_scores = None
-            if not month_signal and 'weekly_guarded' in FORWARD_FREQUENCY.values():
+            if not month_signal and 'weekly_guarded' in cadence_modes:
                 previous_week = prior_week(day_today, market.index)
                 if previous_week is not None:
                     previous_scores, _ = date_ranks(inputs, previous_week, previous_month_signal(previous_week, market.index))
@@ -268,15 +253,15 @@ def forward(now, *, prepare_preview=False):
     if preview_monthly:
         signals, descriptions = prospective_ranks(ranks[0], adjusted, market, day_today)
         state['research'] = {'date': str(today), 'scores': descriptions}
-        state['preview'] = {'date': str(today), 'target': targets_for('candidate', state['books']['candidate'], *ranks)}
-        state['preview']['overlays'] = {key: targets_for(key, state['books'][key], scores, ranks[1])
-                                        for key, scores in signals.items()}
+        state['preview'] = {'date': str(today), 'target': targets_for('candidate', state['books']['candidate'], *ranks),
+                            'overlays': {key: targets_for(key, state['books'][key], scores, ranks[1])
+                                         for key, scores in signals.items()}}
     benchmark_returns = market.pct_change(fill_method=None)
     for day in dates:
         raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
         if day.date() < today:
             missed = checkpoints(day.date(), next_session(day.date()))
-            if 'monthly' in missed or any(mode in missed for mode in FORWARD_FREQUENCY.values()):
+            if 'monthly' in missed or missed & cadence_modes:
                 state['skipped'].append(f'{day.date()} 收盘未在线，未补生成调仓指令')
         if pending_history and day.date() == today:
             coverage = len(raws.keys() & adjs.keys()) / len(MEMBERS)
@@ -326,7 +311,7 @@ def export_studies():
     payload = local_studies({})
     if payload.keys() != STUDIES.keys():
         raise ValueError('Run all four paper studies before exporting the summary')
-    STUDY_SNAPSHOT.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + '\n', encoding='utf-8')
+    write_paper_json(STUDY_SNAPSHOT, payload, indent=2)
     print(STUDY_SNAPSHOT.relative_to(ROOT))
 
 

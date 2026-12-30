@@ -1,35 +1,27 @@
 """Audit stock selection, bounded exit retries and evidence-weighted factor scores."""
-import json
 from statistics import median
 
 import numpy as np
 import pandas as pd
 
-from download_panel import ROOT
 from paper_adaptive import adaptive_schedule
 from paper_construction import cash_exposure_proxy
-from paper_data import previous_month_signal, session_quotes
-from paper_strategy import (CAPITAL, advance, date_ranks, factor_inputs, initial_state,
-                            matched_control, new_account, queue_targets, targets_for)
-from run_frequency_study import SAMPLES, SLIPPAGES, sample_data
+from paper_data import PAPER_OUTPUT as OUTPUT, month_end_sessions, previous_month_signal, session_quotes, write_paper_json
+from paper_research import SAMPLES, SLIPPAGES, sample_data, study_states
+from paper_strategy import CAPITAL, advance, book_stats, date_ranks, factor_inputs, matched_control, queue_targets, targets_for
 
 
-OUTPUT = ROOT / 'reports/local/paper'
 SEEDS = tuple(f'control_{number:02d}' for number in range(1, 33))
 
 
-def summarize(state, name):
-    daily = [row['books'][name] for row in state['history']]
-    nav = np.array([CAPITAL, *(row['nav'] for row in daily)])
+def summarize(daily):
+    stats = book_stats(daily, ())
     pnl = {key: sum(row['pnl'][key] for row in daily) / CAPITAL for key in ('overnight', 'intraday', 'fees')}
-    return {'net': float(nav[-1] / CAPITAL - 1), 'drawdown': float((nav / np.maximum.accumulate(nav) - 1).min()),
-            'cash': sum(row['cash'] / row['nav'] for row in daily) / len(daily),
-            'turnover': sum(row['turnover'] for row in daily) / len(daily) * 252,
-            **pnl}
+    return {'net': stats['return'], 'drawdown': stats['drawdown'], 'cash': stats['mean_cash'],
+            'turnover': stats['turnover'], **pnl}
 
 
-def exposure_path(state, name):
-    daily = [row['books'][name] for row in state['history']]
+def exposure_path(daily):
     nav = np.array([CAPITAL, *(row['nav'] for row in daily)])
     cash = np.array([CAPITAL, *(row['cash'] for row in daily)])
     return nav[1:] / nav[:-1] - 1, cash[:-1] / nav[:-1]
@@ -39,34 +31,25 @@ def replay(sample):
     raw, adjusted, market = sample_data(sample)
     inputs = factor_inputs(adjusted, market)
     adaptive_scores, weights = adaptive_schedule(adjusted, market.index, inputs)
-    dates = market.index[market.index.year == int(sample[-4:])]
+    dates = market.loc[sample[-4:]].index
     index_returns = market.pct_change(fill_method=None).reindex(dates).fillna(0.).to_numpy()
-    states = {}
-    for slip in SLIPPAGES:
-        state = initial_state(str(dates[0].date()), 'strategy_review')
-        state['books'] = {
-            name: {**new_account('retry_exit' if name == 'retry_exit' else None), 'slippage_bps': slip}
-            for name in ('candidate', 'retry_exit', 'adaptive', *SEEDS)
-        }
-        states[slip] = state
+    executions = dict.fromkeys(('candidate', 'retry_exit', 'adaptive', *SEEDS))
+    executions['retry_exit'] = 'retry_exit'
+    states = study_states(str(dates[0].date()), 'strategy_review', executions)
     forced = dict.fromkeys(SLIPPAGES, 0)
-    used_signals = []
-    for position, day in enumerate(dates):
+    month_ends = month_end_sessions(dates)
+    for day in dates:
         label = str(day.date())
-        month_end = position + 1 < len(dates) and dates[position + 1].month != day.month
-        ranks = date_ranks(inputs, day, previous_month_signal(day, market.index)) if month_end else None
-        if month_end:
-            used_signals.append(day)
+        ranks = date_ranks(inputs, day, previous_month_signal(day, market.index)) if day in month_ends else None
         raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
         for slip, state in states.items():
             before = state['books']['candidate']['targets']
             advance(state, label, raws, adjs, ranks, target_books={'candidate', 'retry_exit'})
             if ranks is None:
                 continue
-            if day in adaptive_scores and weights[day]['evidence_months'] >= 6:
-                tilt = targets_for('adaptive', state['books']['adaptive'], adaptive_scores[day], ranks[1])
-            else:
-                tilt = targets_for('adaptive', state['books']['adaptive'], *ranks)
+            use_adaptive = day in weights and weights[day]['evidence_months'] >= 6
+            scores = adaptive_scores[day] if use_adaptive else ranks[0]
+            tilt = targets_for('adaptive', state['books']['adaptive'], scores, ranks[1])
             queue_targets(state, 'adaptive', label, tilt, raws, adjs)
             after = state['books']['candidate']['targets']
             replacements = len(set(after) - set(before))
@@ -78,15 +61,15 @@ def replay(sample):
 
     rows, individual = [], []
     for slip, state in states.items():
-        base, retry = (summarize(state, key) for key in ('candidate', 'retry_exit'))
-        adaptive = summarize(state, 'adaptive')
-        base_return, base_cash = exposure_path(state, 'candidate')
+        daily = {name: [row['books'][name] for row in state['history']] for name in executions}
+        base, retry, adaptive = (summarize(daily[name]) for name in ('candidate', 'retry_exit', 'adaptive'))
+        base_return, base_cash = exposure_path(daily['candidate'])
         controls = []
         for seed in SEEDS:
-            return_path, cash_path = exposure_path(state, seed)
+            return_path, cash_path = exposure_path(daily[seed])
             gap = float(np.sum(base_return - return_path))
             cash_effect = float(np.sum(cash_exposure_proxy(cash_path, base_cash, index_returns)))
-            controls.append({'sample': sample, 'slippage': slip, 'seed': seed, **summarize(state, seed),
+            controls.append({'sample': sample, 'slippage': slip, 'seed': seed, **summarize(daily[seed]),
                              'base_daily_gap': gap, 'base_cash_effect': cash_effect, 'base_residual': gap - cash_effect})
         individual.extend(controls)
         profits = np.array([control['net'] for control in controls])
@@ -106,7 +89,7 @@ def replay(sample):
             'control_residual': median(control['base_residual'] for control in controls),
             'forced_replacements': forced[slip],
         })
-    used_weights = [{'sample': sample, **weights[day]} for day in used_signals if day in weights]
+    used_weights = [{'sample': sample, **record} for day, record in weights.items() if day in month_ends]
     return rows, individual, used_weights
 
 
@@ -144,10 +127,7 @@ def main():
     pd.json_normalize(results, sep='_').to_csv(OUTPUT / 'strategy_review.csv', index=False)
     pd.DataFrame(controls).to_csv(OUTPUT / 'strategy_review_controls.csv', index=False)
     pd.DataFrame(signals).to_csv(OUTPUT / 'strategy_review_weights.csv', index=False)
-    path = OUTPUT / 'strategy_review.json'
-    temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), encoding='utf-8')
-    temporary.replace(path)
+    write_paper_json(OUTPUT / 'strategy_review.json', result)
     print(result['decision'], flush=True)
 
 

@@ -32,9 +32,10 @@ def new_account(execution=None):
     return {'cash': CAPITAL, 'units': {}, 'marks': {}, 'pending': [], 'targets': {}, 'execution': execution}
 
 
-def initial_state(day, mode):
-    names = FORWARD_BOOKS if mode == 'forward' else BOOKS
-    books = {key: new_account(key if key in EXECUTION_BOOKS else None) for key in names}
+def initial_state(day, mode, *, books=None):
+    if books is None:
+        names = FORWARD_BOOKS if mode == 'forward' else BOOKS
+        books = {key: new_account(key if key in EXECUTION_BOOKS else None) for key in names}
     return {'mode': mode, 'start': day, 'last': None, 'books': books, 'history': [], 'orders': [],
             'last_signal': None, 'preview': {}, 'skipped': []}
 
@@ -88,8 +89,23 @@ def matched_control(eligible, previous, replacements, day, *, seed='paper-contro
     return {code: EXPOSURE / NAME_COUNT for code in retained + entrants}
 
 
+def account_value(account):
+    return account['cash'] + sum(units * account['marks'][code] for code, units in account['units'].items())
+
+
+def book_stats(daily, orders):
+    values = pd.Series([CAPITAL, *(row['nav'] for row in daily)])
+    days = max(1, len(daily))
+    return {'return': float(values.iloc[-1] / CAPITAL - 1),
+            'drawdown': float((values / values.cummax() - 1).min()),
+            'mean_cash': sum(row['cash'] / row['nav'] for row in daily) / days,
+            'turnover': sum(row.get('turnover', 0.) for row in daily) * 252 / days,
+            'fees': sum(row['fee'] for row in orders),
+            'fills': sum(row['filled'] > 0 for row in orders), 'attempts': len(orders)}
+
+
 def plan(account, day, target, raw, adjusted, audit=None):
-    nav = account['cash'] + sum(units * account['marks'][code] for code, units in account['units'].items())
+    nav = account_value(account)
     orders = []
     for code in sorted(account['units'].keys() | target.keys()):
         wanted = nav * target.get(code, 0.)
@@ -165,7 +181,7 @@ def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selecte
     row = {'date': day, 'books': {}}
     for key, account in state['books'].items():
         marks = account['marks']
-        prior_nav = account['cash'] + sum(units * marks[code] for code, units in account['units'].items())
+        prior_nav = account_value(account)
         overnight = sum(units * (adjusted[code][0] - marks[code]) for code, units in account['units'].items()
                         if code in adjusted)
         pending = []
@@ -195,7 +211,7 @@ def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selecte
                 marks[code] = close
             else:
                 stale += 1
-        nav = account['cash'] + sum(units * marks[code] for code, units in account['units'].items())
+        nav = account_value(account)
         if account['cash'] < -1e-7 or not isfinite(nav) or nav <= 0:
             raise ValueError('Invalid virtual account balance')
         if not isclose(nav, prior_nav + overnight + intraday - fees, rel_tol=1e-10, abs_tol=1e-6):
