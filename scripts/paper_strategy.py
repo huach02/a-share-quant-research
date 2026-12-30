@@ -6,6 +6,7 @@ from math import floor, isclose, isfinite
 import pandas as pd
 
 from additional_factors import make_additional_features
+from paper_data import month_end_sessions, previous_month_signal, session_quotes
 from paper_frequency import FORWARD_FREQUENCY, LABELS as FREQUENCY_LABELS
 from portfolio import blend_weights, select_weights
 from research_panel import factor_scores, make_features
@@ -70,6 +71,13 @@ def date_ranks(inputs, day, previous_day):
     return scores, inputs[2].loc[day]
 
 
+def monthly_sessions(raw, adjusted, calendar, days, inputs):
+    closes = month_end_sessions(days)
+    for day in days:
+        ranks = date_ranks(inputs, day, previous_month_signal(day, calendar)) if day in closes else None
+        yield day, session_quotes(raw, day), session_quotes(adjusted, day), ranks
+
+
 def targets_for(book, account, scores, risk, selected=None, *, exposure=EXPOSURE):
     weights = selected if selected is not None else select_weights(scores, account['units'], NAME_COUNT, RETAIN_RANK)
     if book == 'downside':
@@ -106,6 +114,7 @@ def book_stats(daily, orders):
 
 def plan(account, day, target, raw, adjusted, audit=None):
     nav = account_value(account)
+    threshold = .005 * nav
     orders = []
     for code in sorted(account['units'].keys() | target.keys()):
         wanted = nav * target.get(code, 0.)
@@ -120,11 +129,11 @@ def plan(account, day, target, raw, adjusted, audit=None):
         difference = wanted - holding
         side = 'buy' if difference > 0 else 'sell'
         close_all = side == 'sell' and code not in target
-        material = abs(difference) >= .005 * nav or (units and close_all)
+        material = abs(difference) >= threshold or (units and close_all)
         shares = floor((abs(difference) / raw_close + 1e-8) / 100) * 100 if material else 0
         if material and side == 'buy' and account.get('execution') == 'near_lot':
             extra = (shares + 100) * raw_close - difference
-            if extra <= .005 * nav and abs(extra) < difference - shares * raw_close:
+            if extra <= threshold and abs(extra) < difference - shares * raw_close:
                 shares += 100
         if side == 'buy' and audit is not None:
             status = '已排队' if shares else '不足一手' if material else '低于最小调仓额'
@@ -191,26 +200,26 @@ def advance(state, day, raw, adjusted, ranks=None, *, exposure=EXPOSURE, selecte
             order['wait'] -= 1
             if order['wait']:
                 pending.append(order)
-            else:
-                result = fill(account, order, day, raw, adjusted)
-                traded += result['notional']
-                fees += result['fee']
-                retry_buy = execution == 'retry_buy' and order['side'] == 'buy'
-                retry_exit = execution == 'retry_exit' and order['side'] == 'sell' and order['all']
-                if (retry_buy or retry_exit) and not order.get('retried') and result['status'] in RETRYABLE:
-                    pending.append({**order, 'wait': 1, 'retried': True})
-                    result['retry_scheduled'] = True
-                state['orders'].append({'book': key, **result})
+                continue
+            result = fill(account, order, day, raw, adjusted)
+            traded += result['notional']
+            fees += result['fee']
+            retry_buy = execution == 'retry_buy' and order['side'] == 'buy'
+            retry_exit = execution == 'retry_exit' and order['side'] == 'sell' and order['all']
+            if (retry_buy or retry_exit) and not order.get('retried') and result['status'] in RETRYABLE:
+                pending.append({**order, 'wait': 1, 'retried': True})
+                result['retry_scheduled'] = True
+            state['orders'].append({'book': key, **result})
         account['pending'] = pending
         stale = 0
         intraday = 0.
         for code, units in account['units'].items():
-            if code in adjusted:
-                opening, close = adjusted[code]
-                intraday += units * (close - opening)
-                marks[code] = close
-            else:
+            if code not in adjusted:
                 stale += 1
+                continue
+            opening, close = adjusted[code]
+            intraday += units * (close - opening)
+            marks[code] = close
         nav = account_value(account)
         if account['cash'] < -1e-7 or not isfinite(nav) or nav <= 0:
             raise ValueError('Invalid virtual account balance')

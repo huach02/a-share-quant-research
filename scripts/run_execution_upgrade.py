@@ -1,9 +1,9 @@
 """Measure execution changes with frozen monthly stock targets and opening limits."""
 import pandas as pd
 
-from paper_data import PAPER_OUTPUT as OUTPUT, month_end_sessions, previous_month_signal, session_quotes, write_paper_json
+from paper_data import PAPER_OUTPUT as OUTPUT, write_paper_json
 from paper_research import study_states
-from paper_strategy import RETRYABLE, advance, book_stats, date_ranks, factor_inputs
+from paper_strategy import RETRYABLE, advance, book_stats, factor_inputs, monthly_sessions
 from run_forward_research import CASES, read_sample
 
 
@@ -52,10 +52,7 @@ def replay(sample):
     dates = market.loc[sample[-4:]].index
     inputs = factor_inputs(adjusted, market)
     states = study_states(str(dates[0].date()), 'execution_research', {name: name for name in MODES})
-    month_ends = month_end_sessions(dates)
-    for day in dates:
-        ranks = date_ranks(inputs, day, previous_month_signal(day, market.index)) if day in month_ends else None
-        raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
+    for day, raws, adjs, ranks in monthly_sessions(raw, adjusted, market.index, dates, inputs):
         for state in states.values():
             advance(state, str(day.date()), raws, adjs, ranks)
     return [summarize_book(state, key, sample, slip) for slip, state in states.items() for key in MODES]

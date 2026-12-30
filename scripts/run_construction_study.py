@@ -5,10 +5,10 @@ import numpy as np
 import pandas as pd
 
 from paper_construction import bounded_risk_weights, cash_exposure_proxy, lot_aware_targets, risk_inputs, target_risk
-from paper_data import PAPER_OUTPUT as OUTPUT, month_end_sessions, previous_month_signal, session_quotes, write_paper_json
+from paper_data import PAPER_OUTPUT as OUTPUT, write_paper_json
 from paper_research import SAMPLES, sample_data, study_states
-from paper_strategy import (CAPITAL, EXPOSURE, NAME_COUNT, RETAIN_RANK, advance, book_stats, date_ranks,
-                            factor_inputs, queue_targets)
+from paper_strategy import (CAPITAL, EXPOSURE, NAME_COUNT, RETAIN_RANK, advance, book_stats, factor_inputs,
+                            monthly_sessions, queue_targets)
 
 
 MODES = {'baseline': '等权量价', 'downside_mix': '同目标股下行协方差配权', 'lot_aware': '整手可成交性选股'}
@@ -22,11 +22,8 @@ def replay(sample):
     dates = market.loc[sample[-4:]].index
     states = study_states(str(dates[0].date()), 'construction_research', dict.fromkeys(BOOK_KEYS.values()))
     diagnostics = []
-    month_ends = month_end_sessions(dates)
-    for day in dates:
-        ranks = date_ranks(rank_inputs, day, previous_month_signal(day, market.index)) if day in month_ends else None
+    for day, raws, adjs, ranks in monthly_sessions(raw, adjusted, market.index, dates, rank_inputs):
         label = str(day.date())
-        raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
         for slip, state in states.items():
             advance(state, label, raws, adjs, ranks, target_books={'candidate'})
             if ranks is None:

@@ -6,7 +6,7 @@ from scipy.optimize import minimize
 from additional_factors import market_residual
 from paper_signals import close_matrix
 from paper_strategy import account_value
-from portfolio import select_weights
+from portfolio import ordered_scores, select_names
 
 
 def risk_inputs(bars, market):
@@ -60,10 +60,9 @@ def bounded_risk_weights(reference, inputs, day):
 
 def lot_aware_targets(scores, account, raw_close, exposure, size, retain):
     """Swap up to two new names for nearby ranks with materially less whole-lot loss."""
-    ranking = scores.dropna().sort_index().sort_values(ascending=False, kind='stable')
-    rank = {code: position for position, code in enumerate(ranking.index)}
-    equal = select_weights(scores, account['units'], size, retain)
-    selected = equal.index.to_list()
+    ranking = ordered_scores(scores.dropna()).index
+    rank = {code: position for position, code in enumerate(ranking)}
+    selected = select_names(ranking, account['units'], size, retain)
     target_yuan = account_value(account) * exposure / size
     lot = pd.Series(raw_close, dtype=float).mul(100).where(lambda price: price.gt(0))
     fillable = (target_yuan // lot).mul(lot).div(target_yuan)
@@ -72,10 +71,11 @@ def lot_aware_targets(scores, account, raw_close, exposure, size, retain):
         cover = fillable.get(code, np.nan)
         if code in account['units'] or not np.isfinite(cover) or cover >= .80:
             continue
-        substitutes = [name for name in ranking.index[rank[code] + 1:rank[code] + 6]
-                       if name not in selected and fillable.get(name, np.nan) >= cover + .10]
-        if substitutes:
-            selected[selected.index(code)] = substitutes[0]
+        nearby = ranking[rank[code] + 1:rank[code] + 6]
+        substitute = next((name for name in nearby if name not in selected and fillable.get(name, np.nan) >= cover + .10),
+                          None)
+        if substitute is not None:
+            selected[selected.index(code)] = substitute
             switched += 1
             if switched == 2:
                 break

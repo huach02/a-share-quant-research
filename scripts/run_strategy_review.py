@@ -6,9 +6,9 @@ import pandas as pd
 
 from paper_adaptive import adaptive_schedule
 from paper_construction import cash_exposure_proxy
-from paper_data import PAPER_OUTPUT as OUTPUT, month_end_sessions, previous_month_signal, session_quotes, write_paper_json
+from paper_data import PAPER_OUTPUT as OUTPUT, write_paper_json
 from paper_research import SAMPLES, SLIPPAGES, sample_data, study_states
-from paper_strategy import CAPITAL, advance, book_stats, date_ranks, factor_inputs, matched_control, queue_targets, targets_for
+from paper_strategy import CAPITAL, advance, book_stats, factor_inputs, matched_control, monthly_sessions, queue_targets, targets_for
 
 
 SEEDS = tuple(f'control_{number:02d}' for number in range(1, 33))
@@ -37,11 +37,11 @@ def replay(sample):
     executions['retry_exit'] = 'retry_exit'
     states = study_states(str(dates[0].date()), 'strategy_review', executions)
     forced = dict.fromkeys(SLIPPAGES, 0)
-    month_ends = month_end_sessions(dates)
-    for day in dates:
+    used_weights = []
+    for day, raws, adjs, ranks in monthly_sessions(raw, adjusted, market.index, dates, inputs):
         label = str(day.date())
-        ranks = date_ranks(inputs, day, previous_month_signal(day, market.index)) if day in month_ends else None
-        raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
+        if ranks is not None and day in weights:
+            used_weights.append({'sample': sample, **weights[day]})
         for slip, state in states.items():
             before = state['books']['candidate']['targets']
             advance(state, label, raws, adjs, ranks, target_books={'candidate', 'retry_exit'})
@@ -89,7 +89,6 @@ def replay(sample):
             'control_residual': median(control['base_residual'] for control in controls),
             'forced_replacements': forced[slip],
         })
-    used_weights = [{'sample': sample, **record} for day, record in weights.items() if day in month_ends]
     return rows, individual, used_weights
 
 

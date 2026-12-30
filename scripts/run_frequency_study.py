@@ -35,7 +35,7 @@ def replay(sample):
             scheduled = {}
             if ranks is not None:
                 scheduled = {mode: ranks for mode, account in state['books'].items()
-                             if cadence_due(mode, day, following, account, ranks[0], preceding, market.index)}
+                             if cadence_due(mode, day, points, account, ranks[0], preceding, market.index)}
             advance(state, str(day.date()), raws, adjs, scheduled_ranks=scheduled)
     return [measure(sample, slip, name, state) for slip, state in states.items() for name in LABELS]
 

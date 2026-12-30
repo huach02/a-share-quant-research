@@ -30,7 +30,8 @@ class PaperFrequencyTest(unittest.TestCase):
         calendar = pd.bdate_range('2027-01-04', '2027-01-15')
         close = pd.Timestamp('2027-01-15')
         account = {'units': dict.fromkeys(held, 1), 'pending': [], 'last_signal': '2027-01-08'}
-        due = lambda prior: cadence_due('weekly_guarded', close, date(2027, 1, 18), account, scores, prior, calendar)
+        points = checkpoints(close.date(), date(2027, 1, 18))
+        due = lambda prior: cadence_due('weekly_guarded', close, points, account, scores, prior, calendar)
         self.assertTrue(due(scores))
         self.assertFalse(due(-scores))
         account['last_signal'] = '2027-01-11'

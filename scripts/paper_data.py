@@ -124,9 +124,10 @@ def archived_raw(sample, adjusted, retired=None):
 def session_quotes(series, day):
     prices = {}
     for code, frame in series.items():
-        values = frame.loc[day, ['open', 'close', 'volume']]
-        if values.notna().all() and (values > 0).all():
-            prices[code] = (float(values.open), float(values.close))
+        quote = tuple(frame.at[day, column] for column in ('open', 'close', 'volume'))
+        if all(pd.notna(value) and value > 0 for value in quote):
+            opening, close, _ = quote
+            prices[code] = (float(opening), float(close))
     return prices
 
 
@@ -149,7 +150,8 @@ def write_paper_json(path, value, *, indent=None):
 
 
 def previous_month_signal(day, calendar):
-    before = calendar[calendar.to_period('M') < day.to_period('M')]
-    if not len(before):
+    boundary = day.normalize().replace(day=1)
+    position = calendar.searchsorted(boundary)
+    if position == 0:
         raise ValueError('Previous monthly closing session is missing')
-    return before[-1]
+    return calendar[position - 1]

@@ -31,7 +31,7 @@
     table { width:100%; border-collapse:collapse; white-space:nowrap; font-variant-numeric:tabular-nums; }
     th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); } th { color:var(--muted); position:sticky; top:0; background:var(--panel); }
     .note { margin:6px 0 10px; } .positive { color:var(--teal); } .negative { color:#ffa5a0; }
-    #attribution-panel + .panel, #review-view > .panel + .panel { margin-top:14px; }
+    #attribution-panel + .panel, #review-panel > .panel + .panel { margin-top:14px; }
     [hidden] { display:none!important; }
     @media(max-width:780px) { main { padding:22px 14px; } header { display:block; } .status { text-align:left; margin-top:10px; } .cards,.details { grid-template-columns:1fr; } .market-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .card ul { max-width:400px; } }
   </style>
@@ -114,7 +114,7 @@
     <p class="note muted">统一因子、目标仓位和成交规则。现金暴露项为相对等权量价的日收益差估计，按日加总，单位为百分点。</p>
     <div id="construction-results" class="table-wrap"></div>
   </section>
-  <div id="review-view" hidden>
+  <div id="review-panel" hidden>
     <section class="panel" id="selection-panel">
       <div class="section-head"><h2>量价评分与随机选股对照</h2></div>
       <p class="note muted" id="control-note"></p>
@@ -211,14 +211,10 @@ function render() {
   if (!data) return;
   byId('status').textContent = data.status.message;
   byId('book-view').hidden = researchViews.includes(mode);
-  byId('execution-panel').hidden = mode !== 'execution';
-  byId('frequency-panel').hidden = mode !== 'frequency';
-  byId('construction-panel').hidden = mode !== 'construction';
-  byId('review-view').hidden = mode !== 'review';
+  researchViews.forEach(view => byId(`${view}-panel`).hidden = view !== mode);
+  const slip = Number(byId('slippage').value), phase = byId('phase').value;
   if (mode === 'review') {
     const study = data.strategy_review;
-    const slip = Number(byId('slippage').value);
-    const phase = byId('phase').value;
     const rows = (study?.results || []).filter(row => row.slippage === slip && row.stage === phase);
     byId('info').textContent = study ? '选股对照与候选规则均为历史回放' : '等待生成策略复核';
     byId('control-note').textContent = study
@@ -242,8 +238,7 @@ function render() {
   }
   if (mode === 'construction') {
     const study = data.construction;
-    const slip = Number(byId('slippage').value);
-    const stage = byId('phase').value === 'selection' ? 'development' : 'review';
+    const stage = phase === 'selection' ? 'development' : 'review';
     const rows = (study?.metrics || []).filter(x => x.slippage === slip && x.stage === stage);
     const exposure = new Map((study?.attribution || []).filter(x => x.slippage === slip)
       .map(x => [`${x.sample}/${x.strategy}`, x.cash_exposure_proxy]));
@@ -259,8 +254,6 @@ function render() {
   }
   if (mode === 'frequency') {
     const study = data.frequency;
-    const slip = Number(byId('slippage').value);
-    const phase = byId('phase').value;
     const rows = (study?.metrics || []).filter(x => x.slippage === slip && x.stage === phase);
     const verdict = study?.decision.passed ? '提频候选通过历史复核' : '提频候选进入并行观察，月频作为基准';
     byId('info').textContent = study ? verdict : '等待生成频率回放';
@@ -271,7 +264,6 @@ function render() {
   }
   if (mode === 'execution') {
     const stats = data.execution;
-    const slip = Number(byId('slippage').value);
     const rows = (stats?.metrics || []).filter(x => x.slippage === slip);
     byId('info').textContent = '五段历史样本使用相同选股目标、整手约束和价格保护线。';
     table(byId('execution-results'), ['样本','执行规则','累计净收益','最大回撤','平均现金','买入意向完成率','费用','补成交'],
@@ -381,11 +373,15 @@ async function refresh() {
     }
     options(byId('sample'),Object.fromEntries(data.replays.map(item => [item.sample,sampleNames[item.sample]])));
     selectMode(mode);
-  } catch (error) { byId('status').textContent = '暂时无法读取本地账本。' + error.message; }
+  } catch (error) {
+    byId('status').textContent = '暂时无法读取本地账本。' + error.message;
+  } finally {
+    if (!data?.archive_only) window.setTimeout(refresh,30000);
+  }
 }
 views.forEach(key => byId(key).onclick = () => selectMode(key));
 byId('portfolio').onchange = byId('sample').onchange = byId('slippage').onchange = byId('phase').onchange = render;
-window.addEventListener('resize',render); refresh(); window.setInterval(refresh,30000);
+window.addEventListener('resize',render); refresh();
 </script>
 </body>
 </html>

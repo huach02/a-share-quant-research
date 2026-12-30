@@ -9,12 +9,21 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
-from paper_data import CHINA, next_session, verified_sessions
+from paper_data import CHINA, next_session, session_quotes, verified_sessions
 from paper_strategy import advance, initial_state, matched_control, new_account
 from run_paper import forward
 
 
 class PaperStrategyTest(unittest.TestCase):
+    def test_session_quotes_exclude_suspensions_and_missing_prices(self):
+        day = pd.Timestamp('2027-01-05')
+        quotes = {
+            code: pd.DataFrame({'open': [opening], 'close': [11.], 'volume': [volume]}, index=[day])
+            for code, opening, volume in [('active', 10., 100.), ('paused', 10., 0.),
+                                          ('missing_open', pd.NA, 100.), ('missing_volume', 10., float('nan'))]
+        }
+        self.assertEqual(session_quotes(quotes, day), {'active': (10., 11.)})
+
     def setUp(self):
         self.codes = [f'{index:06d}' for index in range(50)]
         self.scores = pd.Series(range(50), index=self.codes, dtype=float)

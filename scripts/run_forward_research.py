@@ -9,9 +9,9 @@ import pandas as pd
 
 from download_fundamental_inputs import MID_CACHE
 from download_panel import CACHE, CONFIG, ROOT
-from paper_data import MEMBERS, SAMPLES, archived_raw, online_series, previous_month_signal, replay_quotes, session_quotes, symbol
+from paper_data import MEMBERS, SAMPLES, archived_raw, online_series, replay_quotes, symbol
 from paper_signals import OVERLAY_COVERAGE, close_matrix, market_state, overlay, shock_factors
-from paper_strategy import CAPITAL, EXPOSURE, NAME_COUNT, advance, date_ranks, factor_inputs, initial_state
+from paper_strategy import CAPITAL, EXPOSURE, NAME_COUNT, advance, factor_inputs, initial_state, monthly_sessions, new_account
 from research_panel import load_bars
 from run_factor_forward_check import read_quotes
 
@@ -35,34 +35,28 @@ def read_sample(sample):
     return raw, adjusted, market, volume.reindex(market.index)
 
 
-def single_book(start):
-    state = initial_state(start, 'research')
-    state['books'] = {'candidate': state['books']['candidate']}
-    return state
-
-
 def study(sample):
     raw, adjusted, market, volume = read_sample(sample)
     closes = close_matrix(adjusted)
     states = market_state(closes, volume)
     factors = shock_factors(closes, market)
     inputs = factor_inputs(adjusted, market)
-    dates = market.index[market.index.year == int(sample[-4:])]
-    books = {name: single_book(str(dates[0].date())) for name in VARIANTS}
+    dates = market.loc[sample[-4:]].index
+    books = {name: initial_state(str(dates[0].date()), 'research', books={'candidate': new_account()}) for name in VARIANTS}
     observations = []
-    for index, day in enumerate(dates):
-        month_end = index + 1 < len(dates) and dates[index + 1].month != day.month
+    risk_months = 0
+    for day, raws, adjs, base in monthly_sessions(raw, adjusted, market.index, dates, inputs):
         ranks = {}
-        if month_end:
-            core, risk = date_ranks(inputs, day, previous_month_signal(day, market.index))
-            ranks = dict.fromkeys(VARIANTS, (core, risk))
+        if base is not None:
+            risk_months += bool(states.at[day, 'weak'])
+            core, risk = base
+            ranks = dict.fromkeys(VARIANTS, base)
             for key, factor in factors.items():
                 values = factor.loc[day]
                 ranks[key] = (overlay(core, values), risk)
                 coverage = float(values.reindex(core.index).notna().mean())
                 observations.append({'sample': sample, 'date': day, 'factor': key,
                                      'coverage': coverage, 'used': coverage >= OVERLAY_COVERAGE})
-        raws, adjs = session_quotes(raw, day), session_quotes(adjusted, day)
         shared = None
         for name, state in books.items():
             if name == 'breadth_gate':
@@ -71,7 +65,7 @@ def study(sample):
                 exposure = FIXED_EXPOSURES[name]
             names = shared if name in {'breadth_gate', 'fixed_85'} else None
             advance(state, str(day.date()), raws, adjs, ranks.get(name), exposure=exposure, selected=names)
-            if month_end and name == 'base':
+            if base is not None and name == 'base':
                 targets = state['books']['candidate']['targets']
                 shared = pd.Series(1 / NAME_COUNT, index=list(targets))
     curves = []
@@ -82,7 +76,7 @@ def study(sample):
         rows.append({'sample': sample, 'strategy': name, 'net': equity.iloc[-1] / CAPITAL - 1,
                      'drawdown': (equity / equity.cummax() - 1).min(), 'cash': (frame.cash / frame.nav).mean(),
                      'turnover': frame.turnover.mean() * 252, 'fees': sum(row['fee'] for row in state['orders']),
-                     'risk_months': sum(states.at[day, 'weak'] for day in dates[:-1] if dates[dates.get_loc(day) + 1].month != day.month)})
+                     'risk_months': risk_months})
         curves.append(frame.assign(sample=sample, strategy=name))
     return pd.DataFrame(rows), pd.concat(curves, ignore_index=True), pd.DataFrame(observations)
 

@@ -5,8 +5,11 @@ import pandas as pd
 from lot_execution import allocate_leftover, reserve_entry_budget, restore_entry_funding
 
 
-def select_weights(scores, holdings, size, retain_rank, eligible_entries=None):
-    rank = scores.dropna().sort_index().sort_values(ascending=False, kind="stable").index.tolist()
+def ordered_scores(scores):
+    return scores.sort_index().sort_values(ascending=False, kind="stable")
+
+
+def select_names(rank, holdings, size, retain_rank, eligible_entries=None):
     keep = [code for code in rank[:retain_rank] if holdings.get(code, 0) > 1e-12][:size]
     available = [code for code in rank if code not in keep]
     if eligible_entries is not None:
@@ -15,7 +18,12 @@ def select_weights(scores, holdings, size, retain_rank, eligible_entries=None):
     selected = keep + available[:size - len(keep)]
     if len(selected) != size:
         raise ValueError("Too few securities for a full target portfolio")
-    return pd.Series(1 / size, index=selected)
+    return selected
+
+
+def select_weights(scores, holdings, size, retain_rank, eligible_entries=None):
+    rank = ordered_scores(scores.dropna()).index
+    return pd.Series(1 / size, index=select_names(rank, holdings, size, retain_rank, eligible_entries))
 
 
 def blend_weights(weights, preferences):
